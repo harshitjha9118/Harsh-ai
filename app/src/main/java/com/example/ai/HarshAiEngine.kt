@@ -152,7 +152,8 @@ class HarshAiEngine(
                                 values = listOf(
                                     "WEB_SEARCH",
                                     "AI_GENERATE",
-                                    "CREATE_WEBSITE",\n                                    "CREATE_PDF",
+                                    "CREATE_WEBSITE",
+                                    "CREATE_PDF",
                                     "CREATE_WEDDING_INVITE",
                                     "CREATE_INVOICE",
                                     "CREATE_WORD_DOC",
