@@ -68,7 +68,6 @@ import com.example.core.configureAppCheck
 import com.example.ui.HarshAppViewModel
 import com.example.ui.screens.AutonomousAgentScreen
 import com.example.ui.screens.ChatScreen
-import com.example.ui.screens.DeviceControlScreen
 import com.example.ui.screens.DocumentStudioScreen
 import com.example.ui.screens.PersonalMemoryScreen
 import com.example.ui.screens.PhotoStudioScreen
@@ -90,7 +89,6 @@ object HarshRoutes {
     const val PHOTO_STUDIO = "photo_studio_screen"
     const val VIDEO_STUDIO = "video_studio_screen"
     const val DOCUMENT_STUDIO = "document_studio_screen"
-    const val DEVICE_CONTROL = "device_control_screen"
     const val PERSONAL_MEMORY = "personal_memory_screen"
     const val TASK_HISTORY = "task_history_screen"
     const val SETTINGS = "settings_screen"
@@ -230,7 +228,7 @@ private fun HarshAiAppShell(
         setOf(HarshRoutes.PHOTO_STUDIO, HarshRoutes.VIDEO_STUDIO, HarshRoutes.DOCUMENT_STUDIO)
     }
     val hubRoutes = remember {
-        setOf(HarshRoutes.DEVICE_CONTROL, HarshRoutes.PERSONAL_MEMORY, HarshRoutes.TASK_HISTORY, HarshRoutes.SETTINGS)
+        setOf(HarshRoutes.PERSONAL_MEMORY, HarshRoutes.TASK_HISTORY, HarshRoutes.SETTINGS)
     }
 
     val primaryTabs = remember {
@@ -239,7 +237,7 @@ private fun HarshAiAppShell(
             PrimaryNavTab("Voice", Icons.Default.Mic, HarshRoutes.VOICE, "nav_tab_voice", setOf(HarshRoutes.VOICE)),
             PrimaryNavTab("Agent", Icons.Default.SmartToy, HarshRoutes.AGENT, "nav_tab_agent", setOf(HarshRoutes.AGENT)),
             PrimaryNavTab("Studios", Icons.Default.PhotoCamera, HarshRoutes.PHOTO_STUDIO, "nav_tab_studios", studiosRoutes),
-            PrimaryNavTab("Hub", Icons.Default.Tune, HarshRoutes.DEVICE_CONTROL, "nav_tab_hub", hubRoutes)
+            PrimaryNavTab("Hub", Icons.Default.Tune, HarshRoutes.PERSONAL_MEMORY, "nav_tab_hub", hubRoutes)
         )
     }
 
@@ -277,7 +275,6 @@ private fun HarshAiAppShell(
                     } else if (inHubGroup) {
                         SubSectionRibbon(
                             items = listOf(
-                                Triple("Device Control", Icons.Default.Tune, HarshRoutes.DEVICE_CONTROL),
                                 Triple("Memory", Icons.Default.Memory, HarshRoutes.PERSONAL_MEMORY),
                                 Triple("History", Icons.Default.History, HarshRoutes.TASK_HISTORY),
                                 Triple("Settings", Icons.Default.Settings, HarshRoutes.SETTINGS)
@@ -329,9 +326,6 @@ private fun HarshAiAppShell(
                             }
                             composable(HarshRoutes.DOCUMENT_STUDIO) {
                                 DocumentStudioScreen(viewModel = viewModel)
-                            }
-                            composable(HarshRoutes.DEVICE_CONTROL) {
-                                DeviceControlScreen(viewModel = viewModel)
                             }
                             composable(HarshRoutes.PERSONAL_MEMORY) {
                                 PersonalMemoryScreen(viewModel = viewModel)
