@@ -29,7 +29,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.StopCircle
-import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -264,7 +264,7 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
                         .height(50.dp)
                         .testTag("voice_stop_speaking_button")
                 ) {
-                    Icon(Icons.Default.VolumeOff, contentDescription = null)
+                    Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Stop Speaking")
                 }

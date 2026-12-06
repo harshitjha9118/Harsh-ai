@@ -145,7 +145,7 @@ class DeviceControlManager(
         val resolved = pm.queryIntentActivities(intent, 0)
         return resolved.mapNotNull { info ->
             val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-            val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
+            val label = info.loadLabel(pm).toString().trim()
             if (label.isBlank()) null else InstalledAppInfo(label = label, packageName = pkg)
         }.distinctBy { it.packageName }.sortedBy { it.label.lowercase() }
     }
