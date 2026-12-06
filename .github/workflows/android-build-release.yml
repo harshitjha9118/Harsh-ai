@@ -42,13 +42,15 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" "platforms;android-36"
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36.1" || true
 
-      - name: Setup Gradle Cache
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
-      - name: Ensure Debug Keystore and Gradle Wrapper
+      - name: Ensure Debug Keystore Exists
         shell: bash
         run: |
-          chmod +x gradlew
+          gradle --version
           if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           fi
@@ -67,11 +69,11 @@ jobs:
 
       - name: Run Unit Tests
         shell: bash
-        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
+        run: gradle :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
 
       - name: Build Debug APK
         shell: bash
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK Exists and Prepare Release Metadata
         id: verify_apk
