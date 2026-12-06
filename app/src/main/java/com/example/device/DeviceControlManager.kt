@@ -11,7 +11,6 @@ import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
-import android.telephony.SmsManager
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -84,18 +83,6 @@ class DeviceControlManager(
                 title = "Contacts",
                 description = "Look up contacts by name for calls and SMS composition",
                 granted = has(Manifest.permission.READ_CONTACTS)
-            ),
-            PermissionStatusItem(
-                permission = Manifest.permission.CALL_PHONE,
-                title = "Phone Calls",
-                description = "Place calls only after explicit owner confirmation",
-                granted = has(Manifest.permission.CALL_PHONE)
-            ),
-            PermissionStatusItem(
-                permission = Manifest.permission.SEND_SMS,
-                title = "SMS Messaging",
-                description = "Send SMS only after explicit owner confirmation",
-                granted = has(Manifest.permission.SEND_SMS)
             )
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -118,24 +105,6 @@ class DeviceControlManager(
                 )
             )
         }
-        list.add(
-            PermissionStatusItem(
-                permission = "ACCESSIBILITY_SERVICE",
-                title = "Accessibility Service",
-                description = "Owner-authorized screen understanding and global Android actions",
-                granted = HarshAccessibilityService.isConnected.value,
-                isSpecialSetting = true
-            )
-        )
-        list.add(
-            PermissionStatusItem(
-                permission = "NOTIFICATION_LISTENER",
-                title = "Notification Access",
-                description = "Read and summarize incoming device notifications",
-                granted = HarshNotificationListenerService.isConnected.value,
-                isSpecialSetting = true
-            )
-        )
         return list
     }
 
@@ -330,19 +299,13 @@ class DeviceControlManager(
     suspend fun placeCall(phoneOrName: String): DeviceActionResult {
         val number = resolvePhoneNumber(phoneOrName)
             ?: return DeviceActionResult(false, "No valid phone number found for '$phoneOrName'.")
-        val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
-            PackageManager.PERMISSION_GRANTED
         return try {
-            val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-            val intent = Intent(action, Uri.parse("tel:${Uri.encode(number)}")).apply {
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-            logAction("CALL", "SUCCESS", "Initiated ${if (hasCallPerm) "direct call" else "dialer"} to $number")
-            DeviceActionResult(
-                true,
-                if (hasCallPerm) "Calling $number..." else "Opened Phone dialer for $number (grant CALL_PHONE for direct calling)."
-            )
+            logAction("CALL", "SUCCESS", "Opened Phone dialer for $number")
+            DeviceActionResult(true, "Opened Phone dialer for $number.")
         } catch (e: Exception) {
             logAction("CALL", "FAILED", e.localizedMessage ?: "Call failed")
             DeviceActionResult(false, "Call failed: ${e.localizedMessage}")
@@ -352,23 +315,14 @@ class DeviceControlManager(
     suspend fun sendOrComposeSms(recipient: String, message: String, directSendApproved: Boolean): DeviceActionResult {
         val number = resolvePhoneNumber(recipient)
             ?: return DeviceActionResult(false, "No phone number found for '$recipient'.")
-        val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) ==
-            PackageManager.PERMISSION_GRANTED
         return try {
-            if (directSendApproved && hasSmsPerm && message.isNotBlank()) {
-                val smsManager = context.getSystemService(SmsManager::class.java)
-                smsManager.sendTextMessage(number, null, message, null, null)
-                logAction("SMS_SEND", "SUCCESS", "Sent SMS to $number")
-                DeviceActionResult(true, "SMS sent to $number.")
-            } else {
-                val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(number)}")).apply {
-                    putExtra("sms_body", message)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-                logAction("SMS_COMPOSE", "SUCCESS", "Opened SMS composer for $number")
-                DeviceActionResult(true, "Opened SMS app for $number with your message ready.")
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(number)}")).apply {
+                putExtra("sms_body", message)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            context.startActivity(intent)
+            logAction("SMS_COMPOSE", "SUCCESS", "Opened SMS composer for $number")
+            DeviceActionResult(true, "Opened SMS app for $number with your message ready.")
         } catch (e: Exception) {
             logAction("SMS", "FAILED", e.localizedMessage ?: "SMS error")
             DeviceActionResult(false, "SMS failed: ${e.localizedMessage}")
