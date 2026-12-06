@@ -1,7 +1,6 @@
 package com.example.data.remote
 
 import android.content.Context
-import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -24,7 +23,10 @@ class FirestoreRepository(
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            context.applicationContext.let { ctx ->
+                val resId = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
+                if (resId != 0) ctx.getString(resId) else "ai-studio-android-harshai-1ebe8846-b2e8-48b7-8ef3-d5bdf79e6fde"
+            }
         )
     )
 

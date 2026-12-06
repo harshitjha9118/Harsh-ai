@@ -9,7 +9,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.R
 import com.example.agent.AutonomousAgentEngine
 import com.example.agent.LiveAgentUiState
 import com.example.ai.HarshAiEngine
@@ -1048,7 +1047,8 @@ class HarshAppViewModel(
             viewModelFactory {
                 initializer {
                     val ctx = appContext.applicationContext
-                    val dbId = ctx.getString(R.string.firestore_database_id)
+                    val dbResId = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
+                    val dbId = if (dbResId != 0) ctx.getString(dbResId) else "ai-studio-android-harshai-1ebe8846-b2e8-48b7-8ef3-d5bdf79e6fde"
                     val firestore = FirebaseFirestore.getInstance(dbId)
                     val firestoreRepo = FirestoreRepository(firestore)
                     val roomDb = HarshDatabase.getInstance(ctx)
