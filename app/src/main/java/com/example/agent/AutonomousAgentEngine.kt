@@ -16,7 +16,6 @@ import com.example.data.remote.AgentTaskStatus
 import com.example.data.remote.FirestoreRepository
 import com.example.data.remote.MemoryCategory
 import com.example.device.DeviceControlManager
-import com.example.device.HarshNotificationListenerService
 import com.example.studio.DocumentFormatType
 import com.example.studio.DocumentStudioEngine
 import kotlinx.coroutines.CompletableDeferred
@@ -435,63 +434,13 @@ class AutonomousAgentEngine(
             "CREATE_POSTER" -> generateDocStep(DocumentFormatType.POSTER_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
             "CREATE_LOGO" -> generateDocStep(DocumentFormatType.LOGO_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
             "CREATE_THUMBNAIL" -> generateDocStep(DocumentFormatType.YOUTUBE_THUMBNAIL, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
-            "OPEN_APP" -> {
-                val r = deviceControl.openInstalledApp(input)
-                ToolExecResult(r.success, r.message)
-            }
-            "SET_ALARM" -> {
-                val parts = input.split("|")
-                val timePart = parts.firstOrNull().orEmpty()
-                val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { "Harsh AI Alarm" }
-                val nums = Regex("(\\d{1,2})[:.](\\d{2})").find(timePart)
-                val hour = nums?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 7
-                val min = nums?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
-                val r = deviceControl.setAlarm(hour, min, label)
-                ToolExecResult(r.success, r.message)
-            }
-            "SET_TIMER" -> {
-                val parts = input.split("|")
-                val rawNum = Regex("(\\d+)").find(parts.firstOrNull().orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 60
-                val seconds = if (parts.firstOrNull().orEmpty().lowercase().contains("min")) rawNum * 60 else rawNum
-                val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { "Harsh AI Timer" }
-                val r = deviceControl.setTimer(seconds, label)
-                ToolExecResult(r.success, r.message)
-            }
-            "SET_REMINDER" -> {
-                val parts = input.split("|", limit = 2)
-                val title = parts.firstOrNull()?.trim().orEmpty().ifBlank { "Harsh AI Reminder" }
-                val desc = parts.getOrNull(1)?.trim().orEmpty().ifBlank { input }
-                val startMillis = System.currentTimeMillis() + 60 * 60 * 1000L
-                val r = deviceControl.createCalendarReminder(title, desc, startMillis)
-                ToolExecResult(r.success, r.message)
-            }
-            "VOLUME_CONTROL" -> {
-                val r = deviceControl.adjustVolume(input)
-                ToolExecResult(r.success, r.message)
-            }
-            "MEDIA_CONTROL" -> {
-                val r = deviceControl.controlMediaPlayback(input)
-                ToolExecResult(r.success, r.message)
-            }
-            "OPEN_WIFI_SETTINGS" -> {
-                val r = deviceControl.openWifiControlPanel()
-                ToolExecResult(r.success, r.message)
-            }
-            "OPEN_BLUETOOTH_SETTINGS" -> {
-                val r = deviceControl.openBluetoothSettings()
-                ToolExecResult(r.success, r.message)
-            }
-            "MAKE_CALL" -> {
-                val r = deviceControl.placeCall(input)
-                ToolExecResult(r.success, r.message)
-            }
-            "COMPOSE_SMS" -> {
-                val parts = input.split("|", limit = 2)
-                val recipient = parts.firstOrNull().orEmpty().trim()
-                val body = parts.getOrNull(1)?.trim().orEmpty().ifBlank { previousOutput.take(160) }
-                val r = deviceControl.sendOrComposeSms(recipient, body, directSendApproved = true)
-                ToolExecResult(r.success, r.message)
-            }
+            "OPEN_APP", "SET_ALARM", "SET_TIMER", "SET_REMINDER",
+            "VOLUME_CONTROL", "MEDIA_CONTROL", "OPEN_WIFI_SETTINGS",
+            "OPEN_BLUETOOTH_SETTINGS", "MAKE_CALL", "COMPOSE_SMS",
+            "READ_NOTIFICATIONS" -> ToolExecResult(
+                false,
+                "Phone control is disabled in Harsh AI. This app can only perform tasks inside Harsh AI and its separate cloud tools."
+            )
             "SAVE_MEMORY" -> {
                 val title = step.title.take(80).ifBlank { "Saved Note" }
                 val memRes = firestoreRepository.addMemory(
