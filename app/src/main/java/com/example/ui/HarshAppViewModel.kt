@@ -9,11 +9,18 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.HarshRoutes
 import com.example.agent.AutonomousAgentEngine
+import com.example.agent.CommandRouter
 import com.example.agent.LiveAgentUiState
+import com.example.agent.RoutedCommand
 import com.example.ai.HarshAiEngine
+import com.example.ai.PlannedAgentStep
+import com.example.ai.PlannedAgentWorkflow
 import com.example.ai.WebResearchService
 import com.example.core.ConnectivityObserver
+import com.example.core.FirebaseConfigStatus
+import com.example.core.FirebaseStatusSnapshot
 import com.example.data.local.AiProviderOption
 import com.example.data.local.HarshDatabase
 import com.example.data.local.HarshSettings
@@ -24,6 +31,7 @@ import com.example.data.local.LocalMemoryEntity
 import com.example.data.local.LocalMessageEntity
 import com.example.data.local.LocalStudioArtifactEntity
 import com.example.data.local.SettingsDataStore
+import com.example.data.remote.AgentTaskStatus
 import com.example.data.remote.FirestoreRepository
 import com.example.data.remote.MemoryCategory
 import com.example.device.DeviceControlManager
@@ -74,6 +82,7 @@ data class PhotoStudioUiState(
     val strictFaceLock: Boolean = true,
     val isProcessingAi: Boolean = false,
     val isProcessingLocal: Boolean = false,
+    val pendingAiPrompt: String = "",
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val lastExportedFile: File? = null
@@ -91,6 +100,7 @@ data class VideoStudioUiState(
     val muteAudio: Boolean = false,
     val enhanceContrast: Boolean = false,
     val subtitleText: String = "",
+    val pendingNlCommand: String = "",
     val isParsingCommand: Boolean = false,
     val isExporting: Boolean = false,
     val exportProgress: Int = 0,
@@ -133,6 +143,53 @@ class HarshAppViewModel(
 
     val settings: StateFlow<HarshSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), HarshSettings())
+
+    private val _firebaseStatus = MutableStateFlow(FirebaseConfigStatus.inspect(appContext))
+    val firebaseStatus: StateFlow<FirebaseStatusSnapshot> = _firebaseStatus.asStateFlow()
+
+    private val _pendingNavigationRoute = MutableStateFlow<String?>(null)
+    val pendingNavigationRoute: StateFlow<String?> = _pendingNavigationRoute.asStateFlow()
+
+    fun refreshFirebaseStatus() {
+        _firebaseStatus.value = FirebaseConfigStatus.inspect(appContext)
+    }
+
+    fun consumePendingNavigation() {
+        _pendingNavigationRoute.value = null
+    }
+
+    fun clearPendingStudioInputs() {
+        _photoState.value = _photoState.value.copy(pendingAiPrompt = "")
+        _videoState.value = _videoState.value.copy(pendingNlCommand = "")
+    }
+
+    /**
+     * Returns (label, isWarningOrError) accurately reflecting actual connection & provider readiness.
+     */
+    fun resolveConnectionBadge(online: Boolean, s: HarshSettings, fb: FirebaseStatusSnapshot): Pair<String, Boolean> {
+        if (s.selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
+            return "Offline Mode (Selected)" to false
+        }
+        if (!online) {
+            return if (s.autoOfflineFallback) {
+                "Offline • Auto Fallback" to false
+            } else {
+                "Offline • Reconnect Needed" to true
+            }
+        }
+        if (s.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
+            return if (s.customApiKeyConfigured) {
+                "Online • ${s.customModelName}" to false
+            } else {
+                "Setup Needed • API Key Missing" to true
+            }
+        }
+        return if (fb.isGeminiReady) {
+            "Online • ${s.selectedProvider.displayName}" to false
+        } else {
+            "Setup Needed • Firebase Missing" to true
+        }
+    }
 
     // --- Chat State ---
     private val _activeConversationId = MutableStateFlow("conv_default_${currentUserId.take(8)}")
@@ -345,14 +402,29 @@ class HarshAppViewModel(
         _attachedDocLabel.value = null
     }
 
-    fun sendChatMessage(rawPrompt: String, speakReply: Boolean = false) {
+    fun sendChatMessage(
+        rawPrompt: String,
+        speakReply: Boolean = false,
+        allowCommandRouting: Boolean = true
+    ) {
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty() || _isChatStreaming.value) return
 
-        val convId = _activeConversationId.value
         val img = _attachedImage.value
         val pdfBytes = attachedPdfBytes
         val docTxt = attachedDocText
+
+        // Route actionable commands (photo/passport, video, documents, apps, alarms, device controls)
+        // to their real Android/Studio handlers instead of treating them as ordinary chat
+        if (allowCommandRouting && img == null && pdfBytes == null && docTxt == null) {
+            val routed = CommandRouter.route(prompt)
+            if (routed !is RoutedCommand.Chat) {
+                executeRoutedCommand(routed, fromVoice = speakReply)
+                return
+            }
+        }
+
+        val convId = _activeConversationId.value
         val attachLabel = buildList {
             if (img != null) add("Photo")
             if (_attachedDocLabel.value != null) add(_attachedDocLabel.value!!)
@@ -366,8 +438,9 @@ class HarshAppViewModel(
 
         viewModelScope.launch {
             try {
+                refreshFirebaseStatus()
                 val currentSettings = settings.value
-                val online = isOnline.value
+                val online = connectivityObserver.isOnlineNow()
                 val history = database.chatDao().getMessagesSnapshot(convId)
                 val isFirstMsg = history.isEmpty()
 
@@ -378,13 +451,15 @@ class HarshAppViewModel(
                         content = prompt,
                         attachmentLabel = attachLabel,
                         providerUsed = currentSettings.selectedProvider.displayName,
-                        isOffline = !online
+                        isOffline = !online || currentSettings.selectedProvider == AiProviderOption.OFFLINE_LOCAL
                     )
                 )
 
                 val memories = database.memoryDao().getAllSnapshot()
                 val customKey = settingsStore.decryptedCustomApiKeyFlow.first()
                 var finalReply = ""
+                var actualProviderName = currentSettings.selectedProvider.displayName
+                var actualIsOffline = false
 
                 aiEngine.streamChatResponse(
                     prompt = prompt,
@@ -397,25 +472,28 @@ class HarshAppViewModel(
                     attachedPdfBytes = pdfBytes,
                     attachedDocText = docTxt,
                     useWebResearch = _useWebResearch.value
-                ).collect { accumulated ->
-                    finalReply = accumulated
-                    _streamingText.value = accumulated
+                ).collect { chunk ->
+                    finalReply = chunk.text
+                    actualProviderName = chunk.providerName
+                    actualIsOffline = chunk.isOffline
+                    _streamingText.value = chunk.text
                 }
 
                 if (finalReply.isBlank()) {
-                    _chatError.value = "Model returned an empty response."
+                    val emptyMsg = "AI model returned an empty response."
+                    _chatError.value = emptyMsg
+                    if (speakReply) {
+                        _lastVoiceReply.value = emptyMsg
+                        voiceManager.speak(emptyMsg)
+                    }
                 } else {
-                    val providerLabel = if (!online || currentSettings.selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
-                        "On-Device Offline Engine"
-                    } else currentSettings.selectedProvider.displayName
-
                     database.chatDao().insertMessage(
                         LocalMessageEntity(
                             conversationId = convId,
                             role = "assistant",
                             content = finalReply,
-                            providerUsed = providerLabel,
-                            isOffline = !online
+                            providerUsed = actualProviderName,
+                            isOffline = actualIsOffline
                         )
                     )
 
@@ -428,7 +506,7 @@ class HarshAppViewModel(
                             id = convId,
                             title = title,
                             lastMessagePreview = finalReply.take(120),
-                            providerName = providerLabel,
+                            providerName = actualProviderName,
                             messageCount = totalCount,
                             updatedAt = System.currentTimeMillis()
                         )
@@ -437,7 +515,7 @@ class HarshAppViewModel(
                         conversationId = convId,
                         title = title,
                         lastMessagePreview = finalReply.take(280),
-                        provider = providerLabel,
+                        provider = actualProviderName,
                         messageCount = totalCount,
                         isNew = isFirstMsg
                     )
@@ -450,7 +528,12 @@ class HarshAppViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(VM_TAG, "Chat error", e)
-                _chatError.value = e.localizedMessage ?: "Failed to generate response."
+                val errMsg = HarshAiEngine.formatAiError(e)
+                _chatError.value = errMsg
+                if (speakReply) {
+                    _lastVoiceReply.value = errMsg
+                    voiceManager.speak(errMsg)
+                }
             } finally {
                 _isChatStreaming.value = false
                 _streamingText.value = ""
@@ -458,21 +541,113 @@ class HarshAppViewModel(
         }
     }
 
-    // --- Voice Command Routing ---
+    // --- Voice & Action Command Routing ---
     private fun handleVoiceCommand(command: String) {
-        val lower = command.lowercase()
-        val isActionCommand = listOf(
-            "open ", "kholo", "alarm", "timer", "volume", "awaz", "call ",
-            "sms", "wedding", "shaadi", "invoice", "pdf", "word", "excel", "ppt"
-        ).any { lower.contains(it) }
+        val routed = CommandRouter.route(command)
+        executeRoutedCommand(routed, fromVoice = true)
+    }
 
-        if (isActionCommand) {
-            runAutonomousCommand(command)
-            val ack = "Command mil gaya: $command. Autonomous Agent execute kar raha hai."
-            _lastVoiceReply.value = ack
-            voiceManager.speak(ack)
-        } else {
-            sendChatMessage(command, speakReply = true)
+    private fun executeRoutedCommand(routed: RoutedCommand, fromVoice: Boolean) {
+        when (routed) {
+            is RoutedCommand.Chat -> {
+                sendChatMessage(routed.prompt, speakReply = fromVoice, allowCommandRouting = false)
+            }
+            is RoutedCommand.PhotoStudio -> {
+                _pendingNavigationRoute.value = HarshRoutes.PHOTO_STUDIO
+                val hasPhoto = _photoState.value.currentBitmap != null
+                if (routed.isPassport) {
+                    if (hasPhoto) {
+                        createPassportPhoto(sheet8Copy = routed.sheet8Copy, speakCompletion = fromVoice)
+                    } else {
+                        val msg = "Photo Studio opened for Passport Photo. Pick or capture a photo first to generate it."
+                        _photoState.value = _photoState.value.copy(
+                            statusMessage = msg,
+                            errorMessage = null
+                        )
+                        if (fromVoice) {
+                            _lastVoiceReply.value = msg
+                            voiceManager.speak(msg)
+                        }
+                    }
+                } else {
+                    val msg = if (hasPhoto) {
+                        "Photo Studio opened with your edit request. Tap Apply to run AI edit or adjust filters."
+                    } else {
+                        "Photo Studio opened. Pick or capture a photo first, then tap Apply for: ${routed.instruction}"
+                    }
+                    _photoState.value = _photoState.value.copy(
+                        pendingAiPrompt = routed.instruction,
+                        statusMessage = msg,
+                        errorMessage = null
+                    )
+                    if (fromVoice) {
+                        _lastVoiceReply.value = msg
+                        voiceManager.speak(msg)
+                    }
+                }
+            }
+            is RoutedCommand.VideoStudio -> {
+                _pendingNavigationRoute.value = HarshRoutes.VIDEO_STUDIO
+                _videoState.value = _videoState.value.copy(
+                    pendingNlCommand = routed.instruction,
+                    errorMessage = null
+                )
+                applyNaturalLanguageVideoCommand(routed.instruction, speakResult = fromVoice)
+            }
+            is RoutedCommand.DocumentAction -> {
+                if (routed.openStudioOnly) {
+                    _docState.value = _docState.value.copy(
+                        selectedFormat = routed.format,
+                        statusMessage = "Document Studio opened (${routed.format.label})."
+                    )
+                    _pendingNavigationRoute.value = HarshRoutes.DOCUMENT_STUDIO
+                    if (fromVoice) {
+                        val msg = "Document Studio opened for ${routed.format.label}."
+                        _lastVoiceReply.value = msg
+                        voiceManager.speak(msg)
+                    }
+                } else {
+                    val toolName = when (routed.format) {
+                        DocumentFormatType.WEDDING_CARD -> "CREATE_WEDDING_INVITE"
+                        DocumentFormatType.INVOICE -> "CREATE_INVOICE"
+                        DocumentFormatType.WORD_DOCX -> "CREATE_WORD_DOC"
+                        DocumentFormatType.EXCEL_XLSX -> "CREATE_EXCEL_SHEET"
+                        DocumentFormatType.PPT_PPTX -> "CREATE_PPT_DECK"
+                        DocumentFormatType.POSTER_PNG -> "CREATE_POSTER"
+                        DocumentFormatType.LOGO_PNG -> "CREATE_LOGO"
+                        DocumentFormatType.YOUTUBE_THUMBNAIL -> "CREATE_THUMBNAIL"
+                        else -> "CREATE_PDF"
+                    }
+                    val plan = PlannedAgentWorkflow(
+                        intentSummary = "Create ${routed.format.label}",
+                        missingInputQuestion = "",
+                        steps = listOf(
+                            PlannedAgentStep(
+                                title = "Create ${routed.format.label}",
+                                tool = toolName,
+                                input = routed.instruction,
+                                requiresConfirmation = false
+                            )
+                        ),
+                        plannerSource = "Direct Studio Command Router",
+                        isOfflinePlan = false
+                    )
+                    _pendingNavigationRoute.value = HarshRoutes.AGENT
+                    runAutonomousCommand(
+                        command = routed.instruction,
+                        prebuiltPlan = plan,
+                        speakOutcome = fromVoice
+                    )
+                }
+            }
+            is RoutedCommand.DirectAgentWorkflow -> {
+                _pendingNavigationRoute.value = HarshRoutes.AGENT
+                runAutonomousCommand(
+                    command = routed.command,
+                    prebuiltPlan = routed.directPlan,
+                    speakOutcome = fromVoice
+                )
+            }
         }
     }
 
@@ -494,8 +669,34 @@ class HarshAppViewModel(
     }
 
     // --- Autonomous Agent ---
-    fun runAutonomousCommand(command: String) {
-        agentEngine.enqueueOrRun(command, isOnline.value, viewModelScope)
+    fun runAutonomousCommand(
+        command: String,
+        prebuiltPlan: PlannedAgentWorkflow? = null,
+        speakOutcome: Boolean = false
+    ) {
+        refreshFirebaseStatus()
+        val online = connectivityObserver.isOnlineNow()
+        val currentSettings = settings.value
+        agentEngine.enqueueOrRun(
+            command = command,
+            isOnline = online,
+            scope = viewModelScope,
+            autoOfflineFallback = currentSettings.autoOfflineFallback,
+            selectedProvider = currentSettings.selectedProvider,
+            prebuiltPlan = prebuiltPlan,
+            onOutcome = if (speakOutcome) {
+                { status, detail ->
+                    val announcement = when (status) {
+                        AgentTaskStatus.AWAITING_CONFIRMATION -> detail
+                        AgentTaskStatus.COMPLETED -> detail
+                        AgentTaskStatus.CANCELLED -> detail
+                        else -> "Action failed: $detail"
+                    }
+                    _lastVoiceReply.value = announcement
+                    voiceManager.speak(announcement)
+                }
+            } else null
+        )
     }
 
     fun emergencyStopAll() {
@@ -689,21 +890,24 @@ class HarshAppViewModel(
         }
     }
 
-    fun createPassportPhoto(sheet8Copy: Boolean) {
+    fun createPassportPhoto(sheet8Copy: Boolean, speakCompletion: Boolean = false) {
         val cur = _photoState.value.currentBitmap ?: return
         viewModelScope.launch {
             _photoState.value = _photoState.value.copy(isProcessingLocal = true, errorMessage = null)
             val passport = photoEngine.createPassportSheet(cur, singleCopyOnly = !sheet8Copy)
-            pushPhotoEdit(
-                passport,
-                if (sheet8Copy) "Created 4×6 printable 8-copy Passport Sheet" else "Created 35×45mm Passport Photo"
-            )
+            val msg = if (sheet8Copy) "Created 4×6 printable 8-copy Passport Sheet" else "Created 35×45mm Passport Photo"
+            pushPhotoEdit(passport, msg)
+            if (speakCompletion) {
+                _lastVoiceReply.value = "$msg. Tap Export to Gallery to save."
+                voiceManager.speak(_lastVoiceReply.value)
+            }
         }
     }
 
     fun runAiPhotoEdit(instruction: String) {
         val cur = _photoState.value.currentBitmap
-        if (!isOnline.value) {
+        refreshFirebaseStatus()
+        if (!connectivityObserver.isOnlineNow()) {
             _photoState.value = _photoState.value.copy(
                 errorMessage = "Internet connection required for Gemini AI Photo Editing. Offline filters, crop, passport, and upscale remain available."
             )
@@ -864,15 +1068,29 @@ class HarshAppViewModel(
         _videoState.value = transform(_videoState.value)
     }
 
-    fun applyNaturalLanguageVideoCommand(command: String) {
+    fun applyNaturalLanguageVideoCommand(command: String, speakResult: Boolean = false) {
         if (command.isBlank()) return
         viewModelScope.launch {
+            refreshFirebaseStatus()
+            val online = connectivityObserver.isOnlineNow()
+            val currentSettings = settings.value
             _videoState.value = _videoState.value.copy(isParsingCommand = true, errorMessage = null)
-            val res = aiEngine.parseVideoCommand(command, isOnline.value)
+            val res = aiEngine.parseVideoCommand(
+                command = command,
+                isOnline = online,
+                autoOfflineFallback = currentSettings.autoOfflineFallback,
+                selectedProvider = currentSettings.selectedProvider
+            )
             res.fold(
                 onSuccess = { plan ->
+                    val hasClips = _videoState.value.selectedUris.isNotEmpty()
                     val maxDur = (_videoState.value.primaryDurationMs / 1000f).takeIf { it > 0f } ?: 60f
                     val resolvedEnd = if (plan.endSec > 0f) minOf(plan.endSec, maxDur) else maxDur
+                    val status = if (hasClips) {
+                        "${plan.summary}. Tap Export MP4 to render."
+                    } else {
+                        "${plan.summary}. Pick your video clips and tap Export MP4."
+                    }
                     _videoState.value = _videoState.value.copy(
                         isParsingCommand = false,
                         startSec = plan.startSec.coerceIn(0f, resolvedEnd),
@@ -881,14 +1099,23 @@ class HarshAppViewModel(
                         filterPreset = plan.filterPreset,
                         aspectPreset = plan.aspectPreset,
                         subtitleText = plan.subtitleOverlayText.ifBlank { _videoState.value.subtitleText },
-                        statusMessage = plan.summary
+                        statusMessage = status
                     )
+                    if (speakResult) {
+                        _lastVoiceReply.value = status
+                        voiceManager.speak(status)
+                    }
                 },
                 onFailure = { err ->
+                    val errMsg = err.localizedMessage ?: "Could not parse video command."
                     _videoState.value = _videoState.value.copy(
                         isParsingCommand = false,
-                        errorMessage = err.localizedMessage ?: "Could not parse video command."
+                        errorMessage = errMsg
                     )
+                    if (speakResult) {
+                        _lastVoiceReply.value = errMsg
+                        voiceManager.speak(errMsg)
+                    }
                 }
             )
         }
@@ -977,6 +1204,9 @@ class HarshAppViewModel(
         val s = _docState.value
         val prompt = topicPrompt.ifBlank { "${s.selectedFormat.label}: ${s.title}" }
         viewModelScope.launch {
+            refreshFirebaseStatus()
+            val online = connectivityObserver.isOnlineNow()
+            val currentSettings = settings.value
             _docState.value = s.copy(isDraftingAi = true, errorMessage = null)
             val instruction = when (s.selectedFormat) {
                 DocumentFormatType.INVOICE -> "Generate clean itemized invoice lines formatted as 'Item Description: Amount' (numbers only after colon) for: $prompt"
@@ -984,13 +1214,23 @@ class HarshAppViewModel(
                 DocumentFormatType.WEDDING_CARD -> "Write an elegant Indian wedding invitation message (Hindi/Hinglish/English) with ceremony schedule and venue for: $prompt"
                 else -> "Draft polished, ready-to-export ${s.selectedFormat.label} content for: $prompt"
             }
-            val res = aiEngine.generateQuickText(instruction, isOnline.value)
+            val res = aiEngine.generateQuickText(
+                prompt = instruction,
+                isOnline = online,
+                autoOfflineFallback = currentSettings.autoOfflineFallback,
+                selectedProvider = currentSettings.selectedProvider
+            )
             res.fold(
                 onSuccess = { text ->
+                    val modeNote = if (!online || currentSettings.selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
+                        "Drafted locally (Offline mode)."
+                    } else {
+                        "Drafted content with ${currentSettings.selectedProvider.displayName}."
+                    }
                     _docState.value = _docState.value.copy(
                         isDraftingAi = false,
                         bodyContent = text,
-                        statusMessage = "Drafted content with Harsh AI."
+                        statusMessage = modeNote
                     )
                 },
                 onFailure = { err ->

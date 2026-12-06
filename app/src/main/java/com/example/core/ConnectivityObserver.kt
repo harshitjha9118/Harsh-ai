@@ -21,7 +21,7 @@ class ConnectivityObserver(private val context: Context) {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
@@ -29,7 +29,7 @@ class ConnectivityObserver(private val context: Context) {
         trySend(isOnlineNow())
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                trySend(true)
+                trySend(isOnlineNow())
             }
 
             override fun onLost(network: Network) {
@@ -40,8 +40,10 @@ class ConnectivityObserver(private val context: Context) {
                 network: Network,
                 networkCapabilities: NetworkCapabilities
             ) {
-                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                trySend(hasInternet)
+                val hasValidatedInternet =
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                trySend(hasValidatedInternet)
             }
         }
         val request = NetworkRequest.Builder()

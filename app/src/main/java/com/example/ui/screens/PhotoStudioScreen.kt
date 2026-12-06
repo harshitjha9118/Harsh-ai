@@ -78,6 +78,13 @@ fun PhotoStudioScreen(viewModel: HarshAppViewModel) {
     var customAiPrompt by remember { mutableStateOf("") }
     var showCamera by remember { mutableStateOf(false) }
 
+    androidx.compose.runtime.LaunchedEffect(state.pendingAiPrompt) {
+        if (state.pendingAiPrompt.isNotBlank()) {
+            customAiPrompt = state.pendingAiPrompt
+            viewModel.clearPendingStudioInputs()
+        }
+    }
+
     val singlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri -> uri?.let { viewModel.loadPhotoIntoStudio(it) } }

@@ -182,6 +182,8 @@ private fun HarshAiAppShell(
         factory = HarshAppViewModel.provideFactory(context.applicationContext, userId)
     )
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val pendingNavRoute by viewModel.pendingNavigationRoute.collectAsStateWithLifecycle()
+    val topAgentState by viewModel.agentState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -194,6 +196,30 @@ private fun HarshAiAppShell(
             viewModel.loadPhotoIntoStudio(sharedImageUri)
             navController.navigate(HarshRoutes.PHOTO_STUDIO) { launchSingleTop = true }
             onConsumeShare()
+        }
+    }
+
+    LaunchedEffect(pendingNavRoute) {
+        val route = pendingNavRoute
+        if (route != null) {
+            viewModel.consumePendingNavigation()
+            navController.navigate(route) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(topAgentState.studioNavigationTarget) {
+        val target = topAgentState.studioNavigationTarget
+        if (target != null) {
+            viewModel.agentEngine.clearNavigationTarget()
+            val mappedRoute = when (target.uppercase()) {
+                "PHOTO", "PHOTO_STUDIO" -> HarshRoutes.PHOTO_STUDIO
+                "VIDEO", "VIDEO_STUDIO" -> HarshRoutes.VIDEO_STUDIO
+                "DOCUMENT", "DOCUMENT_STUDIO" -> HarshRoutes.DOCUMENT_STUDIO
+                else -> null
+            }
+            if (mappedRoute != null) {
+                navController.navigate(mappedRoute) { launchSingleTop = true }
+            }
         }
     }
 

@@ -66,7 +66,11 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
     val scope = rememberCoroutineScope()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val firebaseStatus by viewModel.firebaseStatus.collectAsStateWithLifecycle()
+    val (badgeLabel, badgeIsError) = viewModel.resolveConnectionBadge(isOnline, settings, firebaseStatus)
     val isStreaming by viewModel.isChatStreaming.collectAsStateWithLifecycle()
+    val chatError by viewModel.chatError.collectAsStateWithLifecycle()
     val lastReply by viewModel.lastVoiceReply.collectAsStateWithLifecycle()
     val isServiceActive by VoiceAssistantForegroundService.isRunning.collectAsStateWithLifecycle()
 
@@ -129,6 +133,12 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
                     text = "Say \"Hey Harsh AI\" • Hindi • Hinglish • English",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                com.example.ui.components.ConnectivityBadge(
+                    isOnline = isOnline,
+                    providerLabel = badgeLabel,
+                    isError = badgeIsError
                 )
             }
         }
@@ -207,7 +217,8 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
                     }
                 }
 
-                if (voiceState.errorMessage != null) {
+                val visibleError = voiceState.errorMessage ?: chatError
+                if (visibleError != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -215,7 +226,7 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = voiceState.errorMessage!!,
+                            text = visibleError,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.Center,

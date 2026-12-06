@@ -21,6 +21,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         if (FirebaseApp.getApps(context).isEmpty()) {
             val initialized = FirebaseApp.initializeApp(context)
             if (initialized == null) {
+                FirebaseConfigStatus.appCheckReady = false
+                FirebaseConfigStatus.appCheckMode = "Firebase Missing"
+                FirebaseConfigStatus.appCheckError =
+                    "FirebaseApp is not configured (app/google-services.json missing for ${context.packageName})."
                 Log.w(TAG, "FirebaseApp not configured in this build; skipping App Check initialization.")
                 return
             }
@@ -46,6 +50,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
+            FirebaseConfigStatus.appCheckReady = true
+            FirebaseConfigStatus.appCheckMode = if (!debugToken.isNullOrEmpty()) {
+                "Debug Provider (Token Attached)"
+            } else {
+                "Debug Provider"
+            }
+            FirebaseConfigStatus.appCheckError = null
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
             val resId = context.resources.getIdentifier(
@@ -59,15 +70,27 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
+                    FirebaseConfigStatus.appCheckReady = true
+                    FirebaseConfigStatus.appCheckMode = "reCAPTCHA Enterprise"
+                    FirebaseConfigStatus.appCheckError = null
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
+                    FirebaseConfigStatus.appCheckReady = false
+                    FirebaseConfigStatus.appCheckMode = "Missing reCAPTCHA Key"
+                    FirebaseConfigStatus.appCheckError = "recaptcha_site_key resource string is blank."
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
                 }
             } else {
+                FirebaseConfigStatus.appCheckReady = false
+                FirebaseConfigStatus.appCheckMode = "Missing reCAPTCHA Key"
+                FirebaseConfigStatus.appCheckError = "recaptcha_site_key string resource not found in package."
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
             }
         }
     } catch (e: Exception) {
+        FirebaseConfigStatus.appCheckReady = false
+        FirebaseConfigStatus.appCheckMode = "Init Failed"
+        FirebaseConfigStatus.appCheckError = e.localizedMessage ?: "App Check initialization failed."
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }

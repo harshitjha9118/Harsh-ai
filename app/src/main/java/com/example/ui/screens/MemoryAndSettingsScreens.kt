@@ -377,9 +377,9 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
     val credentialManager = remember { CredentialManager.create(context) }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
-    val firebaseReady = remember(context) {
-        runCatching { FirebaseApp.getApps(context.applicationContext).isNotEmpty() }.getOrDefault(false)
-    }
+    val firebaseStatus by viewModel.firebaseStatus.collectAsStateWithLifecycle()
+    val (badgeLabel, badgeIsError) = viewModel.resolveConnectionBadge(isOnline, settings, firebaseStatus)
+    val firebaseReady = firebaseStatus.isFirebaseInitialized
     val currentUser = remember(firebaseReady, viewModel.currentUserId) {
         if (firebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
     }
@@ -424,9 +424,26 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("AI Intelligence Provider", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        if (isOnline) "Network: Online (Cloud AI Ready)" else "Network: Offline (Auto On-Device Mode Active)",
+                        text = badgeLabel,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isOnline) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+                        color = when {
+                            badgeIsError -> MaterialTheme.colorScheme.error
+                            isOnline -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.secondary
+                        }
+                    )
+                    Text(
+                        text = if (firebaseStatus.isGeminiReady) {
+                            "Firebase AI Logic: Configured (${firebaseStatus.projectId ?: "project"}) • App Check: ${firebaseStatus.appCheckMode}"
+                        } else {
+                            firebaseStatus.setupError ?: "Firebase AI Logic not configured for ${firebaseStatus.packageName}."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (firebaseStatus.isGeminiReady) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
                     )
 
                     AiProviderOption.entries.forEach { option ->

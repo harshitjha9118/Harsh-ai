@@ -90,6 +90,8 @@ fun ChatScreen(
     val chatError by viewModel.chatError.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val firebaseStatus by viewModel.firebaseStatus.collectAsStateWithLifecycle()
+    val (badgeLabel, badgeIsError) = viewModel.resolveConnectionBadge(isOnline, settings, firebaseStatus)
     val attachedImage by viewModel.attachedImage.collectAsStateWithLifecycle()
     val attachedDocLabel by viewModel.attachedDocLabel.collectAsStateWithLifecycle()
     val useWebResearch by viewModel.useWebResearch.collectAsStateWithLifecycle()
@@ -142,7 +144,8 @@ fun ChatScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 ConnectivityBadge(
                     isOnline = isOnline,
-                    providerLabel = settings.selectedProvider.displayName
+                    providerLabel = badgeLabel,
+                    isError = badgeIsError
                 )
             }
             Row {

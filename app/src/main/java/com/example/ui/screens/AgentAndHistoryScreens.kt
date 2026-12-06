@@ -234,6 +234,13 @@ fun AutonomousAgentScreen(
                         if (agentState.intentSummary.isNotBlank()) {
                             Text(agentState.intentSummary, style = MaterialTheme.typography.titleSmall)
                         }
+                        if (agentState.plannerSource.isNotBlank()) {
+                            Text(
+                                text = "Planner: ${agentState.plannerSource}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
 
                         if (agentState.steps.isNotEmpty()) {
                             val progress = agentState.steps.count {

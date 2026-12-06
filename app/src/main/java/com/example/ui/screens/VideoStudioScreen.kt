@@ -68,6 +68,13 @@ fun VideoStudioScreen(viewModel: HarshAppViewModel) {
 
     var nlCommand by remember { mutableStateOf("") }
 
+    LaunchedEffect(state.pendingNlCommand) {
+        if (state.pendingNlCommand.isNotBlank()) {
+            nlCommand = state.pendingNlCommand
+            viewModel.clearPendingStudioInputs()
+        }
+    }
+
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(6)
     ) { uris -> if (uris.isNotEmpty()) viewModel.setSelectedVideos(uris) }

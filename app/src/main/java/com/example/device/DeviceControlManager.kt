@@ -151,8 +151,25 @@ class DeviceControlManager(
     }
 
     suspend fun openInstalledApp(query: String): DeviceActionResult {
-        val clean = query.lowercase()
-            .replace(Regex("(open|launch|start|kholo|chalao|app)"), "")
+        val normalizedHindi = query.lowercase()
+            .replace("व्हाट्सएप", "whatsapp")
+            .replace("व्हाट्सऐप", "whatsapp")
+            .replace("यूट्यूब", "youtube")
+            .replace("कैमरा", "camera")
+            .replace("सेटिंग्स", "settings")
+            .replace("सेटिंग", "settings")
+            .replace("क्रोम", "chrome")
+            .replace("गैलरी", "gallery")
+            .replace("कैलकुलेटर", "calculator")
+            .replace("कैलेंडर", "calendar")
+            .replace("क्लॉक", "clock")
+            .replace("इंस्टाग्राम", "instagram")
+            .replace("मैप्स", "maps")
+            .replace("जीमेल", "gmail")
+            .replace("फोन", "phone")
+        val clean = normalizedHindi
+            .replace(Regex("(open|launch|start|kholo|khol do|chalao|app|खोलो|खोल दो|चलाओ|ऐप|ओपन|को)"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
         if (clean.isBlank()) {
             return DeviceActionResult(false, "Please specify which app to open.")
@@ -160,6 +177,7 @@ class DeviceControlManager(
         val apps = getInstalledLauncherApps()
         val match = apps.firstOrNull { it.label.equals(clean, ignoreCase = true) }
             ?: apps.firstOrNull { it.label.lowercase().contains(clean) || it.packageName.lowercase().contains(clean) }
+            ?: apps.firstOrNull { clean.contains(it.label.lowercase()) && it.label.length >= 3 }
 
         return if (match != null) {
             val launchIntent = context.packageManager.getLaunchIntentForPackage(match.packageName)
@@ -382,21 +400,32 @@ class DeviceControlManager(
         return match?.phoneNumber
     }
 
-    fun openWifiControlPanel() {
+    fun openWifiControlPanel(): DeviceActionResult {
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
         } else {
             Intent(Settings.ACTION_WIFI_SETTINGS)
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
+        return try {
             context.startActivity(intent)
+            DeviceActionResult(true, "Opened Android Wi-Fi & Internet settings.")
         } catch (_: Exception) {
-            context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            try {
+                context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                DeviceActionResult(true, "Opened Android Wi-Fi settings.")
+            } catch (e: Exception) {
+                DeviceActionResult(false, "Could not open Wi-Fi settings: ${e.localizedMessage}")
+            }
         }
     }
 
-    fun openBluetoothSettings() {
-        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    fun openBluetoothSettings(): DeviceActionResult {
+        return try {
+            context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            DeviceActionResult(true, "Opened Android Bluetooth settings.")
+        } catch (e: Exception) {
+            DeviceActionResult(false, "Could not open Bluetooth settings: ${e.localizedMessage}")
+        }
     }
 
     fun openAccessibilitySettings() {

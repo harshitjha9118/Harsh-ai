@@ -2,8 +2,10 @@ package com.example.agent
 
 import com.example.ai.HarshAiEngine
 import com.example.ai.PlannedAgentStep
+import com.example.ai.PlannedAgentWorkflow
 import com.example.ai.WebResearchService
 import com.example.data.local.AgentTaskDao
+import com.example.data.local.AiProviderOption
 import com.example.data.local.LocalAgentTaskEntity
 import com.example.data.local.LocalMemoryEntity
 import com.example.data.local.LocalStudioArtifactEntity
@@ -52,6 +54,7 @@ data class LiveAgentUiState(
     val activeTaskId: String? = null,
     val command: String = "",
     val intentSummary: String = "",
+    val plannerSource: String = "",
     val missingInputPrompt: String = "",
     val status: AgentTaskStatus = AgentTaskStatus.QUEUED,
     val steps: List<AgentStepUi> = emptyList(),
@@ -62,6 +65,12 @@ data class LiveAgentUiState(
     val errorMessage: String? = null,
     val queue: List<String> = emptyList(),
     val studioNavigationTarget: String? = null
+)
+
+private data class QueuedAgentRequest(
+    val command: String,
+    val prebuiltPlan: PlannedAgentWorkflow?,
+    val onOutcome: ((AgentTaskStatus, String) -> Unit)?
 )
 
 class AutonomousAgentEngine(
@@ -79,17 +88,26 @@ class AutonomousAgentEngine(
 
     private var activeJob: Job? = null
     private var confirmationDeferred: CompletableDeferred<Boolean>? = null
-    private val commandQueue = ArrayDeque<String>()
+    private val commandQueue = ArrayDeque<QueuedAgentRequest>()
 
-    fun enqueueOrRun(command: String, isOnline: Boolean, scope: CoroutineScope) {
+    fun enqueueOrRun(
+        command: String,
+        isOnline: Boolean,
+        scope: CoroutineScope,
+        autoOfflineFallback: Boolean = true,
+        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN,
+        prebuiltPlan: PlannedAgentWorkflow? = null,
+        onOutcome: ((AgentTaskStatus, String) -> Unit)? = null
+    ) {
         val clean = command.trim()
         if (clean.isEmpty()) return
+        val req = QueuedAgentRequest(clean, prebuiltPlan, onOutcome)
         if (activeJob?.isActive == true) {
-            commandQueue.addLast(clean)
-            _state.value = _state.value.copy(queue = commandQueue.toList())
+            commandQueue.addLast(req)
+            _state.value = _state.value.copy(queue = commandQueue.map { it.command })
             return
         }
-        startExecution(clean, isOnline, scope)
+        startExecution(req, isOnline, autoOfflineFallback, selectedProvider, scope)
     }
 
     fun clearNavigationTarget() {
@@ -125,18 +143,35 @@ class AutonomousAgentEngine(
         )
     }
 
-    private fun startExecution(command: String, isOnline: Boolean, scope: CoroutineScope) {
+    private fun startExecution(
+        request: QueuedAgentRequest,
+        isOnline: Boolean,
+        autoOfflineFallback: Boolean,
+        selectedProvider: AiProviderOption,
+        scope: CoroutineScope
+    ) {
+        val command = request.command
         activeJob = scope.launch {
             val taskId = "task_${UUID.randomUUID().toString().replace("-", "").take(16)}"
             _state.value = LiveAgentUiState(
                 activeTaskId = taskId,
                 command = command,
                 status = AgentTaskStatus.PLANNING,
-                queue = commandQueue.toList()
+                queue = commandQueue.map { it.command }
             )
             persistTask(taskId, command, AgentTaskStatus.PLANNING, "Planning steps...", "", emptyList(), isNew = true)
 
-            val planRes = aiEngine.planAutonomousWorkflow(command, isOnline)
+            val planRes = if (request.prebuiltPlan != null) {
+                Result.success(request.prebuiltPlan)
+            } else {
+                aiEngine.planAutonomousWorkflow(
+                    command = command,
+                    isOnline = isOnline,
+                    autoOfflineFallback = autoOfflineFallback,
+                    selectedProvider = selectedProvider
+                )
+            }
+
             val plan = planRes.getOrElse { err ->
                 val msg = err.localizedMessage ?: "Failed to create execution plan."
                 _state.value = _state.value.copy(
@@ -144,7 +179,8 @@ class AutonomousAgentEngine(
                     errorMessage = msg
                 )
                 persistTask(taskId, command, AgentTaskStatus.FAILED, "Planning failed", msg, emptyList(), isNew = false)
-                drainNext(isOnline, scope)
+                request.onOutcome?.invoke(AgentTaskStatus.FAILED, msg)
+                drainNext(isOnline, autoOfflineFallback, selectedProvider, scope)
                 return@launch
             }
 
@@ -154,12 +190,13 @@ class AutonomousAgentEngine(
                     title = step.title,
                     tool = step.tool,
                     input = step.input,
-                    requiresConfirmation = step.requiresConfirmation || isSensitiveTool(step.tool)
+                    requiresConfirmation = step.requiresConfirmation || isSensitiveStep(step)
                 )
             }.toMutableList()
 
             _state.value = _state.value.copy(
                 intentSummary = plan.intentSummary,
+                plannerSource = plan.plannerSource,
                 missingInputPrompt = plan.missingInputQuestion,
                 status = AgentTaskStatus.RUNNING,
                 steps = uiSteps.toList()
@@ -169,7 +206,9 @@ class AutonomousAgentEngine(
             var lastOutputText = ""
             var lastFile: File? = null
             var lastMime: String? = null
-            var anyFailed = false
+            var failedCount = 0
+            var completedCount = 0
+            var skippedCount = 0
 
             for (i in uiSteps.indices) {
                 while (_state.value.isPaused) {
@@ -191,11 +230,16 @@ class AutonomousAgentEngine(
                             description = "${step.title}\nAction: ${step.input}"
                         )
                     )
+                    request.onOutcome?.invoke(
+                        AgentTaskStatus.AWAITING_CONFIRMATION,
+                        "Confirmation required before ${step.title}. Please tap Approve or Deny on screen."
+                    )
                     val approved = deferred.await()
                     if (!approved) {
+                        skippedCount++
                         uiSteps[i] = step.copy(
                             state = StepExecutionState.SKIPPED,
-                            output = "Denied by owner confirmation gate."
+                            output = "Cancelled — denied by owner confirmation gate."
                         )
                         _state.value = _state.value.copy(
                             status = AgentTaskStatus.RUNNING,
@@ -213,10 +257,13 @@ class AutonomousAgentEngine(
                     previousOutput = lastOutputText,
                     lastFile = lastFile,
                     lastMime = lastMime,
-                    isOnline = isOnline
+                    isOnline = isOnline,
+                    autoOfflineFallback = autoOfflineFallback,
+                    selectedProvider = selectedProvider
                 )
 
                 if (exec.success) {
+                    completedCount++
                     lastOutputText = exec.output
                     if (exec.file != null) {
                         lastFile = exec.file
@@ -230,7 +277,7 @@ class AutonomousAgentEngine(
                         _state.value = _state.value.copy(studioNavigationTarget = exec.navigateStudio)
                     }
                 } else {
-                    anyFailed = true
+                    failedCount++
                     uiSteps[i] = uiSteps[i].copy(
                         state = StepExecutionState.FAILED,
                         output = exec.output
@@ -244,11 +291,17 @@ class AutonomousAgentEngine(
                 )
             }
 
-            val finalStatus = if (anyFailed && uiSteps.none { it.state == StepExecutionState.COMPLETED }) {
-                AgentTaskStatus.FAILED
-            } else {
-                AgentTaskStatus.COMPLETED
+            // Never claim COMPLETED if any step failed or if all steps were denied/skipped
+            val finalStatus = when {
+                failedCount > 0 -> AgentTaskStatus.FAILED
+                completedCount == 0 && skippedCount > 0 -> AgentTaskStatus.CANCELLED
+                else -> AgentTaskStatus.COMPLETED
             }
+
+            val failureNote = if (failedCount > 0) {
+                uiSteps.filter { it.state == StepExecutionState.FAILED }
+                    .joinToString("; ") { "${it.title}: ${it.output}" }
+            } else null
 
             val summary = uiSteps.joinToString("\n") { s ->
                 "[${s.state.name}] ${s.title}: ${s.output}"
@@ -257,23 +310,42 @@ class AutonomousAgentEngine(
                 status = finalStatus,
                 steps = uiSteps.toList(),
                 lastArtifactFile = lastFile,
-                lastArtifactMime = lastMime
+                lastArtifactMime = lastMime,
+                errorMessage = failureNote
             )
             persistTask(taskId, command, finalStatus, plan.intentSummary, summary, uiSteps, isNew = false)
-            drainNext(isOnline, scope)
+
+            val spokenSummary = when (finalStatus) {
+                AgentTaskStatus.COMPLETED -> uiSteps.lastOrNull { it.state == StepExecutionState.COMPLETED }?.output
+                    ?: "Action completed."
+                AgentTaskStatus.CANCELLED -> "Action cancelled by confirmation gate."
+                else -> failureNote ?: "Action could not be completed."
+            }
+            request.onOutcome?.invoke(finalStatus, spokenSummary)
+
+            drainNext(isOnline, autoOfflineFallback, selectedProvider, scope)
         }
     }
 
-    private fun drainNext(isOnline: Boolean, scope: CoroutineScope) {
+    private fun drainNext(
+        isOnline: Boolean,
+        autoOfflineFallback: Boolean,
+        selectedProvider: AiProviderOption,
+        scope: CoroutineScope
+    ) {
         val next = commandQueue.removeFirstOrNull()
-        _state.value = _state.value.copy(queue = commandQueue.toList())
+        _state.value = _state.value.copy(queue = commandQueue.map { it.command })
         if (next != null) {
-            startExecution(next, isOnline, scope)
+            startExecution(next, isOnline, autoOfflineFallback, selectedProvider, scope)
         }
     }
 
-    private fun isSensitiveTool(tool: String): Boolean =
-        tool in setOf("MAKE_CALL", "COMPOSE_SMS", "DELETE_FILE", "PAYMENT")
+    private fun isSensitiveStep(step: PlannedAgentStep): Boolean {
+        val tool = step.tool.uppercase()
+        if (tool in setOf("MAKE_CALL", "COMPOSE_SMS", "DELETE_FILE", "PAYMENT")) return true
+        val lower = "${step.title} ${step.input}".lowercase()
+        return listOf("delete ", "remove file", "pay ", "payment", "upi", "transfer money").any { lower.contains(it) }
+    }
 
     private data class ToolExecResult(
         val success: Boolean,
@@ -288,11 +360,16 @@ class AutonomousAgentEngine(
         previousOutput: String,
         lastFile: File?,
         lastMime: String?,
-        isOnline: Boolean
+        isOnline: Boolean,
+        autoOfflineFallback: Boolean,
+        selectedProvider: AiProviderOption
     ): ToolExecResult {
         val input = step.input.trim()
         return when (step.tool.uppercase()) {
             "WEB_SEARCH" -> {
+                if (!isOnline) {
+                    return ToolExecResult(false, "Live web search requires an internet connection.")
+                }
                 val res = webResearchService.searchWeb(input, maxResults = 4)
                 res.fold(
                     onSuccess = { list ->
@@ -309,7 +386,7 @@ class AutonomousAgentEngine(
                 val prompt = if (previousOutput.isNotBlank()) {
                     "Context:\n$previousOutput\n\nTask:\n$input"
                 } else input
-                val res = aiEngine.generateQuickText(prompt, isOnline)
+                val res = aiEngine.generateQuickText(prompt, isOnline, autoOfflineFallback, selectedProvider)
                 res.fold(
                     onSuccess = { ToolExecResult(true, it) },
                     onFailure = { ToolExecResult(false, "AI generation failed: ${it.localizedMessage}") }
@@ -320,25 +397,34 @@ class AutonomousAgentEngine(
                 "Wedding Invitation",
                 "Write warm traditional Indian wedding invitation text (include bride/groom ceremony, date/time, venue, RSVP) for: $input",
                 previousOutput,
-                isOnline
+                isOnline,
+                autoOfflineFallback,
+                selectedProvider
             )
             "CREATE_INVOICE" -> generateDocStep(
                 DocumentFormatType.INVOICE,
                 "Invoice",
                 "Create itemized invoice rows (Format each line as 'Item Name: Amount') for: $input",
                 previousOutput,
-                isOnline
+                isOnline,
+                autoOfflineFallback,
+                selectedProvider
             )
-            "CREATE_PDF" -> generateDocStep(DocumentFormatType.PDF, step.title, input, previousOutput, isOnline)
-            "CREATE_WORD_DOC" -> generateDocStep(DocumentFormatType.WORD_DOCX, step.title, input, previousOutput, isOnline)
+            "CREATE_PDF" -> generateDocStep(DocumentFormatType.PDF, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_WORD_DOC" -> generateDocStep(DocumentFormatType.WORD_DOCX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
             "CREATE_EXCEL_SHEET" -> generateDocStep(
                 DocumentFormatType.EXCEL_XLSX,
                 step.title,
                 "Format as CSV rows (comma separated header and rows) for: $input",
                 previousOutput,
-                isOnline
+                isOnline,
+                autoOfflineFallback,
+                selectedProvider
             )
-            "CREATE_PPT_DECK" -> generateDocStep(DocumentFormatType.PPT_PPTX, step.title, input, previousOutput, isOnline)
+            "CREATE_PPT_DECK" -> generateDocStep(DocumentFormatType.PPT_PPTX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_POSTER" -> generateDocStep(DocumentFormatType.POSTER_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_LOGO" -> generateDocStep(DocumentFormatType.LOGO_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_THUMBNAIL" -> generateDocStep(DocumentFormatType.YOUTUBE_THUMBNAIL, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
             "OPEN_APP" -> {
                 val r = deviceControl.openInstalledApp(input)
                 ToolExecResult(r.success, r.message)
@@ -356,9 +442,17 @@ class AutonomousAgentEngine(
             "SET_TIMER" -> {
                 val parts = input.split("|")
                 val rawNum = Regex("(\\d+)").find(parts.firstOrNull().orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 60
-                val seconds = if (input.lowercase().contains("min")) rawNum * 60 else rawNum
+                val seconds = if (parts.firstOrNull().orEmpty().lowercase().contains("min")) rawNum * 60 else rawNum
                 val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { "Harsh AI Timer" }
                 val r = deviceControl.setTimer(seconds, label)
+                ToolExecResult(r.success, r.message)
+            }
+            "SET_REMINDER" -> {
+                val parts = input.split("|", limit = 2)
+                val title = parts.firstOrNull()?.trim().orEmpty().ifBlank { "Harsh AI Reminder" }
+                val desc = parts.getOrNull(1)?.trim().orEmpty().ifBlank { input }
+                val startMillis = System.currentTimeMillis() + 60 * 60 * 1000L
+                val r = deviceControl.createCalendarReminder(title, desc, startMillis)
                 ToolExecResult(r.success, r.message)
             }
             "VOLUME_CONTROL" -> {
@@ -367,6 +461,14 @@ class AutonomousAgentEngine(
             }
             "MEDIA_CONTROL" -> {
                 val r = deviceControl.controlMediaPlayback(input)
+                ToolExecResult(r.success, r.message)
+            }
+            "OPEN_WIFI_SETTINGS" -> {
+                val r = deviceControl.openWifiControlPanel()
+                ToolExecResult(r.success, r.message)
+            }
+            "OPEN_BLUETOOTH_SETTINGS" -> {
+                val r = deviceControl.openBluetoothSettings()
                 ToolExecResult(r.success, r.message)
             }
             "MAKE_CALL" -> {
@@ -412,13 +514,18 @@ class AutonomousAgentEngine(
             }
             "OPEN_PHOTO_STUDIO" -> ToolExecResult(
                 true,
-                "Photo Studio ready for your image workflow ($input). Select photos in Photo Studio to apply edits & export.",
+                "Opened Photo Studio for your request ($input). Pick or capture a photo to edit and export.",
                 navigateStudio = "photo_studio"
             )
             "OPEN_VIDEO_STUDIO" -> ToolExecResult(
                 true,
-                "Video Studio ready for your video workflow ($input). Select video clips in Video Studio to process & export.",
+                "Opened Video Studio for your request ($input). Pick clips to apply edits and export MP4.",
                 navigateStudio = "video_studio"
+            )
+            "OPEN_DOCUMENT_STUDIO" -> ToolExecResult(
+                true,
+                "Opened Document Studio for your request ($input).",
+                navigateStudio = "document_studio"
             )
             "SHARE_LAST_FILE" -> {
                 if (lastFile != null && lastMime != null) {
@@ -437,14 +544,27 @@ class AutonomousAgentEngine(
         title: String,
         prompt: String,
         previousOutput: String,
-        isOnline: Boolean
+        isOnline: Boolean,
+        autoOfflineFallback: Boolean,
+        selectedProvider: AiProviderOption
     ): ToolExecResult {
-        val draftContent = if (isOnline) {
-            aiEngine.generateQuickText(
-                if (previousOutput.isNotBlank()) "$prompt\n\nContext:\n$previousOutput" else prompt,
-                isOnline = true
-            ).getOrElse { prompt }
+        var aiNote = ""
+        val draftContent = if (isOnline && selectedProvider != AiProviderOption.OFFLINE_LOCAL) {
+            val res = aiEngine.generateQuickText(
+                prompt = if (previousOutput.isNotBlank()) "$prompt\n\nContext:\n$previousOutput" else prompt,
+                isOnline = true,
+                autoOfflineFallback = autoOfflineFallback,
+                selectedProvider = selectedProvider
+            )
+            res.fold(
+                onSuccess = { it },
+                onFailure = { err ->
+                    aiNote = " (Local document created without Gemini copywriting: ${err.localizedMessage})"
+                    if (previousOutput.isNotBlank()) "$prompt\n\n$previousOutput" else prompt
+                }
+            )
         } else {
+            aiNote = " (Created locally in Offline mode)"
             if (previousOutput.isNotBlank()) "$prompt\n\n$previousOutput" else prompt
         }
         val docRes = documentStudio.createDocument(format, title, draftContent)
@@ -460,7 +580,7 @@ class AutonomousAgentEngine(
                 )
                 ToolExecResult(
                     success = true,
-                    output = "${doc.previewSummary}\nPath: ${doc.file.name}",
+                    output = "${doc.previewSummary}$aiNote\nPath: ${doc.file.name}",
                     file = doc.file,
                     mimeType = doc.format.mimeType
                 )

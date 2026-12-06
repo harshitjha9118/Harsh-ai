@@ -180,9 +180,14 @@ fun AnimatedHarshOrb(
 fun ConnectivityBadge(
     isOnline: Boolean,
     providerLabel: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isError: Boolean = false
 ) {
-    val badgeColor = if (isOnline) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+    val badgeColor = when {
+        isError -> MaterialTheme.colorScheme.error
+        isOnline -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.secondary
+    }
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
@@ -201,7 +206,7 @@ fun ConnectivityBadge(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (isOnline) providerLabel else "Offline Local",
+                text = providerLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = badgeColor,
                 fontWeight = FontWeight.SemiBold
