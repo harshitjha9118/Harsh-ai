@@ -55,8 +55,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.HarshAppViewModel
 import com.example.ui.components.AnimatedHarshOrb
+import com.example.ui.components.FirebaseSetupGuideCard
 import com.example.ui.components.HarshGlassCard
 import com.example.ui.components.OrbMode
+import com.example.ui.components.isFirebaseMissingMessage
 import com.example.voice.VoiceAssistantForegroundService
 import kotlinx.coroutines.launch
 
@@ -217,7 +219,18 @@ fun VoiceScreen(viewModel: HarshAppViewModel) {
                     }
                 }
 
-                val visibleError = voiceState.errorMessage ?: chatError
+                val showFirebaseGuide = viewModel.shouldShowFirebaseSetupGuide(settings, firebaseStatus) ||
+                    isFirebaseMissingMessage(chatError)
+                val visibleError = voiceState.errorMessage ?: chatError?.takeUnless { isFirebaseMissingMessage(it) }
+                if (showFirebaseGuide) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FirebaseSetupGuideCard(
+                        packageName = firebaseStatus.packageName,
+                        onUseOfflineMode = { viewModel.switchToOfflineMode() },
+                        onOpenSettings = { viewModel.navigateToSettings() },
+                        compact = true
+                    )
+                }
                 if (visibleError != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(

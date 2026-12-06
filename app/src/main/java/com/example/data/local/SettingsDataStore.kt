@@ -14,10 +14,12 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 private val Context.harshDataStore: DataStore<Preferences> by preferencesDataStore(name = "harsh_ai_settings")
 
@@ -50,15 +52,18 @@ enum class AiProviderOption(
         id = "openai_compatible",
         displayName = "OpenAI-Compatible API",
         modelId = "gpt-4o-mini",
-        description = "Custom OpenAI / OpenRouter / Groq / local Ollama compatible endpoint",
+        description = "Works without Firebase: connect OpenAI, Groq, OpenRouter, or local Ollama",
         requiresCustomEndpoint = true
     ),
     OFFLINE_LOCAL(
         id = "offline_local",
         displayName = "On-Device Offline Engine",
         modelId = "local-ondevice-assistant",
-        description = "Offline local assistant for device actions, memory search, math & document tools"
+        description = "Works offline & without Firebase: local math, GST, units, memory, device & studio tools"
     );
+
+    val isGemini: Boolean
+        get() = this == GEMINI_HYDROGEN || this == GEMINI_FLASH_LITE || this == GEMINI_ARGON
 
     companion object {
         fun fromId(id: String?): AiProviderOption =
@@ -85,8 +90,12 @@ object LocalKeystoreCrypto {
     private const val KEY_ALIAS = "harsh_ai_local_aes_key"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val FALLBACK_PREFS = "harsh_ai_local_vault"
+    private const val FALLBACK_KEY_ENTRY = "aes_fallback_key"
+    private const val PREFIX_KEYSTORE = "ks:"
+    private const val PREFIX_APP_KEY = "ak:"
 
-    private fun getOrCreateKey(): SecretKey? {
+    private fun getOrCreateKeystoreKey(): SecretKey? {
         return try {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
@@ -108,9 +117,25 @@ object LocalKeystoreCrypto {
         }
     }
 
-    fun encrypt(plainText: String): String {
-        if (plainText.isBlank()) return ""
-        val key = getOrCreateKey() ?: return ""
+    private fun getOrCreateAppPrivateKey(context: Context): SecretKey? {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(FALLBACK_KEY_ENTRY, null)
+            val bytes = if (!existing.isNullOrBlank()) {
+                Base64.decode(existing, Base64.NO_WRAP)
+            } else {
+                ByteArray(32).also {
+                    SecureRandom().nextBytes(it)
+                    prefs.edit().putString(FALLBACK_KEY_ENTRY, Base64.encodeToString(it, Base64.NO_WRAP)).commit()
+                }
+            }
+            SecretKeySpec(bytes, "AES")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encryptWithKey(plainText: String, key: SecretKey): String? {
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -121,23 +146,50 @@ object LocalKeystoreCrypto {
             System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
             Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (_: Exception) {
-            ""
+            null
         }
     }
 
-    fun decrypt(encoded: String): String {
-        if (encoded.isBlank()) return ""
-        val key = getOrCreateKey() ?: return ""
+    private fun decryptWithKey(encoded: String, key: SecretKey): String? {
         return try {
             val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= 12) return ""
+            if (combined.size <= 12) return null
             val iv = combined.copyOfRange(0, 12)
             val ciphertext = combined.copyOfRange(12, combined.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
         } catch (_: Exception) {
-            ""
+            null
+        }
+    }
+
+    fun encrypt(context: Context, plainText: String): String {
+        if (plainText.isBlank()) return ""
+        val ksKey = getOrCreateKeystoreKey()
+        if (ksKey != null) {
+            encryptWithKey(plainText, ksKey)?.let { return "$PREFIX_KEYSTORE$it" }
+        }
+        val appKey = getOrCreateAppPrivateKey(context) ?: return ""
+        return encryptWithKey(plainText, appKey)?.let { "$PREFIX_APP_KEY$it" } ?: ""
+    }
+
+    fun decrypt(context: Context, encoded: String): String {
+        if (encoded.isBlank()) return ""
+        return when {
+            encoded.startsWith(PREFIX_KEYSTORE) -> {
+                val key = getOrCreateKeystoreKey() ?: return ""
+                decryptWithKey(encoded.removePrefix(PREFIX_KEYSTORE), key).orEmpty()
+            }
+            encoded.startsWith(PREFIX_APP_KEY) -> {
+                val key = getOrCreateAppPrivateKey(context) ?: return ""
+                decryptWithKey(encoded.removePrefix(PREFIX_APP_KEY), key).orEmpty()
+            }
+            else -> {
+                // Backward compatibility with previously encrypted Keystore blobs
+                val key = getOrCreateKeystoreKey() ?: return ""
+                decryptWithKey(encoded, key).orEmpty()
+            }
         }
     }
 }
@@ -177,7 +229,7 @@ class SettingsDataStore(private val context: Context) {
 
     val decryptedCustomApiKeyFlow: Flow<String> = context.harshDataStore.data.map { prefs ->
         val enc = prefs[Keys.CUSTOM_API_KEY_ENC].orEmpty()
-        LocalKeystoreCrypto.decrypt(enc)
+        LocalKeystoreCrypto.decrypt(context, enc)
     }
 
     suspend fun setProvider(provider: AiProviderOption) {
@@ -216,20 +268,46 @@ class SettingsDataStore(private val context: Context) {
         context.harshDataStore.edit { it[Keys.WEB_RESEARCH] = enabled }
     }
 
-    suspend fun saveCustomProvider(baseUrl: String, modelName: String, rawApiKey: String?) {
+    suspend fun clearCustomApiKey() {
         context.harshDataStore.edit { prefs ->
-            val normalizedUrl = baseUrl.trim().let {
-                if (it.endsWith("/")) it else "$it/"
+            prefs[Keys.CUSTOM_API_KEY_ENC] = ""
+        }
+    }
+
+    suspend fun saveCustomProvider(
+        baseUrl: String,
+        modelName: String,
+        rawApiKey: String?,
+        activateProvider: Boolean = false
+    ): Boolean {
+        var keySavedOk = true
+        context.harshDataStore.edit { prefs ->
+            val trimmedUrl = baseUrl.trim()
+            val normalizedUrl = if (trimmedUrl.isEmpty()) {
+                "https://api.openai.com/v1/"
+            } else if (trimmedUrl.endsWith("/")) {
+                trimmedUrl
+            } else {
+                "$trimmedUrl/"
             }
             prefs[Keys.CUSTOM_BASE_URL] = normalizedUrl
             prefs[Keys.CUSTOM_MODEL] = modelName.trim().ifEmpty { "gpt-4o-mini" }
             if (rawApiKey != null) {
-                prefs[Keys.CUSTOM_API_KEY_ENC] = if (rawApiKey.isBlank()) {
-                    ""
+                if (rawApiKey.isBlank()) {
+                    prefs[Keys.CUSTOM_API_KEY_ENC] = ""
                 } else {
-                    LocalKeystoreCrypto.encrypt(rawApiKey.trim())
+                    val encrypted = LocalKeystoreCrypto.encrypt(context, rawApiKey.trim())
+                    if (encrypted.isNotBlank()) {
+                        prefs[Keys.CUSTOM_API_KEY_ENC] = encrypted
+                    } else {
+                        keySavedOk = false
+                    }
                 }
             }
+            if (activateProvider) {
+                prefs[Keys.PROVIDER_ID] = AiProviderOption.OPENAI_COMPATIBLE.id
+            }
         }
+        return keySavedOk
     }
 }

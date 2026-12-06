@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -371,7 +374,12 @@ private fun HarshAiAppShell(
                             )
                         }
                     }
-                    contentArea(Modifier.weight(1f))
+                    contentArea(
+                        Modifier
+                            .weight(1f)
+                            .navigationBarsPadding()
+                            .imePadding()
+                    )
                 }
             } else {
                 Scaffold(
@@ -390,7 +398,12 @@ private fun HarshAiAppShell(
                         }
                     }
                 ) { innerPadding ->
-                    contentArea(Modifier.padding(innerPadding))
+                    contentArea(
+                        Modifier
+                            .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
+                            .imePadding()
+                    )
                 }
             }
         }

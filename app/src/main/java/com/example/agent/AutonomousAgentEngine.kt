@@ -1,6 +1,7 @@
 package com.example.agent
 
 import com.example.ai.HarshAiEngine
+import com.example.ai.OpenAiEndpointConfig
 import com.example.ai.PlannedAgentStep
 import com.example.ai.PlannedAgentWorkflow
 import com.example.ai.WebResearchService
@@ -96,6 +97,7 @@ class AutonomousAgentEngine(
         scope: CoroutineScope,
         autoOfflineFallback: Boolean = true,
         selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN,
+        openAiConfig: OpenAiEndpointConfig = OpenAiEndpointConfig(),
         prebuiltPlan: PlannedAgentWorkflow? = null,
         onOutcome: ((AgentTaskStatus, String) -> Unit)? = null
     ) {
@@ -107,7 +109,7 @@ class AutonomousAgentEngine(
             _state.value = _state.value.copy(queue = commandQueue.map { it.command })
             return
         }
-        startExecution(req, isOnline, autoOfflineFallback, selectedProvider, scope)
+        startExecution(req, isOnline, autoOfflineFallback, selectedProvider, openAiConfig, scope)
     }
 
     fun clearNavigationTarget() {
@@ -148,6 +150,7 @@ class AutonomousAgentEngine(
         isOnline: Boolean,
         autoOfflineFallback: Boolean,
         selectedProvider: AiProviderOption,
+        openAiConfig: OpenAiEndpointConfig,
         scope: CoroutineScope
     ) {
         val command = request.command
@@ -168,7 +171,8 @@ class AutonomousAgentEngine(
                     command = command,
                     isOnline = isOnline,
                     autoOfflineFallback = autoOfflineFallback,
-                    selectedProvider = selectedProvider
+                    selectedProvider = selectedProvider,
+                    openAiConfig = openAiConfig
                 )
             }
 
@@ -180,7 +184,7 @@ class AutonomousAgentEngine(
                 )
                 persistTask(taskId, command, AgentTaskStatus.FAILED, "Planning failed", msg, emptyList(), isNew = false)
                 request.onOutcome?.invoke(AgentTaskStatus.FAILED, msg)
-                drainNext(isOnline, autoOfflineFallback, selectedProvider, scope)
+                drainNext(isOnline, autoOfflineFallback, selectedProvider, openAiConfig, scope)
                 return@launch
             }
 
@@ -259,7 +263,8 @@ class AutonomousAgentEngine(
                     lastMime = lastMime,
                     isOnline = isOnline,
                     autoOfflineFallback = autoOfflineFallback,
-                    selectedProvider = selectedProvider
+                    selectedProvider = selectedProvider,
+                    openAiConfig = openAiConfig
                 )
 
                 if (exec.success) {
@@ -323,7 +328,7 @@ class AutonomousAgentEngine(
             }
             request.onOutcome?.invoke(finalStatus, spokenSummary)
 
-            drainNext(isOnline, autoOfflineFallback, selectedProvider, scope)
+            drainNext(isOnline, autoOfflineFallback, selectedProvider, openAiConfig, scope)
         }
     }
 
@@ -331,12 +336,13 @@ class AutonomousAgentEngine(
         isOnline: Boolean,
         autoOfflineFallback: Boolean,
         selectedProvider: AiProviderOption,
+        openAiConfig: OpenAiEndpointConfig,
         scope: CoroutineScope
     ) {
         val next = commandQueue.removeFirstOrNull()
         _state.value = _state.value.copy(queue = commandQueue.map { it.command })
         if (next != null) {
-            startExecution(next, isOnline, autoOfflineFallback, selectedProvider, scope)
+            startExecution(next, isOnline, autoOfflineFallback, selectedProvider, openAiConfig, scope)
         }
     }
 
@@ -362,7 +368,8 @@ class AutonomousAgentEngine(
         lastMime: String?,
         isOnline: Boolean,
         autoOfflineFallback: Boolean,
-        selectedProvider: AiProviderOption
+        selectedProvider: AiProviderOption,
+        openAiConfig: OpenAiEndpointConfig
     ): ToolExecResult {
         val input = step.input.trim()
         return when (step.tool.uppercase()) {
@@ -386,7 +393,7 @@ class AutonomousAgentEngine(
                 val prompt = if (previousOutput.isNotBlank()) {
                     "Context:\n$previousOutput\n\nTask:\n$input"
                 } else input
-                val res = aiEngine.generateQuickText(prompt, isOnline, autoOfflineFallback, selectedProvider)
+                val res = aiEngine.generateQuickText(prompt, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
                 res.fold(
                     onSuccess = { ToolExecResult(true, it) },
                     onFailure = { ToolExecResult(false, "AI generation failed: ${it.localizedMessage}") }
@@ -399,7 +406,8 @@ class AutonomousAgentEngine(
                 previousOutput,
                 isOnline,
                 autoOfflineFallback,
-                selectedProvider
+                selectedProvider,
+                openAiConfig
             )
             "CREATE_INVOICE" -> generateDocStep(
                 DocumentFormatType.INVOICE,
@@ -408,10 +416,11 @@ class AutonomousAgentEngine(
                 previousOutput,
                 isOnline,
                 autoOfflineFallback,
-                selectedProvider
+                selectedProvider,
+                openAiConfig
             )
-            "CREATE_PDF" -> generateDocStep(DocumentFormatType.PDF, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
-            "CREATE_WORD_DOC" -> generateDocStep(DocumentFormatType.WORD_DOCX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_PDF" -> generateDocStep(DocumentFormatType.PDF, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
+            "CREATE_WORD_DOC" -> generateDocStep(DocumentFormatType.WORD_DOCX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
             "CREATE_EXCEL_SHEET" -> generateDocStep(
                 DocumentFormatType.EXCEL_XLSX,
                 step.title,
@@ -419,12 +428,13 @@ class AutonomousAgentEngine(
                 previousOutput,
                 isOnline,
                 autoOfflineFallback,
-                selectedProvider
+                selectedProvider,
+                openAiConfig
             )
-            "CREATE_PPT_DECK" -> generateDocStep(DocumentFormatType.PPT_PPTX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
-            "CREATE_POSTER" -> generateDocStep(DocumentFormatType.POSTER_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
-            "CREATE_LOGO" -> generateDocStep(DocumentFormatType.LOGO_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
-            "CREATE_THUMBNAIL" -> generateDocStep(DocumentFormatType.YOUTUBE_THUMBNAIL, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider)
+            "CREATE_PPT_DECK" -> generateDocStep(DocumentFormatType.PPT_PPTX, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
+            "CREATE_POSTER" -> generateDocStep(DocumentFormatType.POSTER_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
+            "CREATE_LOGO" -> generateDocStep(DocumentFormatType.LOGO_PNG, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
+            "CREATE_THUMBNAIL" -> generateDocStep(DocumentFormatType.YOUTUBE_THUMBNAIL, step.title, input, previousOutput, isOnline, autoOfflineFallback, selectedProvider, openAiConfig)
             "OPEN_APP" -> {
                 val r = deviceControl.openInstalledApp(input)
                 ToolExecResult(r.success, r.message)
@@ -546,7 +556,8 @@ class AutonomousAgentEngine(
         previousOutput: String,
         isOnline: Boolean,
         autoOfflineFallback: Boolean,
-        selectedProvider: AiProviderOption
+        selectedProvider: AiProviderOption,
+        openAiConfig: OpenAiEndpointConfig
     ): ToolExecResult {
         var aiNote = ""
         val draftContent = if (isOnline && selectedProvider != AiProviderOption.OFFLINE_LOCAL) {
@@ -554,12 +565,13 @@ class AutonomousAgentEngine(
                 prompt = if (previousOutput.isNotBlank()) "$prompt\n\nContext:\n$previousOutput" else prompt,
                 isOnline = true,
                 autoOfflineFallback = autoOfflineFallback,
-                selectedProvider = selectedProvider
+                selectedProvider = selectedProvider,
+                openAiConfig = openAiConfig
             )
             res.fold(
                 onSuccess = { it },
                 onFailure = { err ->
-                    aiNote = " (Local document created without Gemini copywriting: ${err.localizedMessage})"
+                    aiNote = " (Local document created without cloud copywriting: ${err.localizedMessage})"
                     if (previousOutput.isNotBlank()) "$prompt\n\n$previousOutput" else prompt
                 }
             )

@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -55,15 +58,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.core.onGoogleSignInClicked
 import com.example.core.signOutUser
 import com.example.data.local.AiProviderOption
 import com.example.data.local.LocalMemoryEntity
 import com.example.data.remote.MemoryCategory
 import com.example.ui.HarshAppViewModel
+import com.example.ui.components.FirebaseSetupGuideCard
 import com.example.ui.components.HarshGlassCard
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -384,10 +392,23 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
         if (firebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
     }
 
+    val openAiTestStatus by viewModel.openAiTestStatus.collectAsStateWithLifecycle()
+    val isTestingOpenAi by viewModel.isTestingOpenAi.collectAsStateWithLifecycle()
+
     var customBaseUrl by remember(settings.customBaseUrl) { mutableStateOf(settings.customBaseUrl) }
     var customModelName by remember(settings.customModelName) { mutableStateOf(settings.customModelName) }
+    var showApiKey by remember { mutableStateOf(false) }
     var customApiKeyInput by remember { mutableStateOf("") }
     var savedBanner by remember { mutableStateOf<String?>(null) }
+
+    val openAiPresets = remember {
+        listOf(
+            Triple("OpenAI", "https://api.openai.com/v1/", "gpt-4o-mini"),
+            Triple("Groq", "https://api.groq.com/openai/v1/", "llama-3.3-70b-versatile"),
+            Triple("OpenRouter", "https://openrouter.ai/api/v1/", "openai/gpt-4o-mini"),
+            Triple("Ollama (Local)", "http://127.0.0.1:11434/v1/", "llama3.2")
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -399,7 +420,7 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
         item {
             Text("Harsh AI Settings", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text(
-                "Multi-model AI routing, encrypted provider keys, language & theme",
+                "Multi-model AI routing, encrypted provider keys, offline engine & theme",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -415,6 +436,26 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                         modifier = Modifier.padding(12.dp)
                     )
                 }
+            }
+        }
+
+        // Calm Firebase Setup Guide when google-services.json is absent from this APK
+        if (!firebaseStatus.isGeminiReady) {
+            item {
+                FirebaseSetupGuideCard(
+                    packageName = firebaseStatus.packageName,
+                    onUseOfflineMode = {
+                        viewModel.switchToOfflineMode()
+                        savedBanner = "Switched to On-Device Offline Mode. Local AI commands, memory & Studios are ready."
+                    },
+                    onOpenSettings = {
+                        scope.launch {
+                            viewModel.settingsStore.setProvider(AiProviderOption.OPENAI_COMPATIBLE)
+                            savedBanner = "Selected OpenAI-Compatible API Mode. Enter your endpoint & API key below."
+                        }
+                    },
+                    compact = false
+                )
             }
         }
 
@@ -434,16 +475,12 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                     )
                     Text(
                         text = if (firebaseStatus.isGeminiReady) {
-                            "Firebase AI Logic: Configured (${firebaseStatus.projectId ?: "project"}) • App Check: ${firebaseStatus.appCheckMode}"
+                            "Firebase AI Logic: Configured (${firebaseStatus.projectId ?: "project"}) • Package: ${firebaseStatus.packageName} • App Check: ${firebaseStatus.appCheckMode}"
                         } else {
-                            firebaseStatus.setupError ?: "Firebase AI Logic not configured for ${firebaseStatus.packageName}."
+                            "Firebase Status: Optional (not bundled for ${firebaseStatus.packageName}). Use On-Device Offline Mode or OpenAI-Compatible API below."
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (firebaseStatus.isGeminiReady) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.error
-                        }
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     AiProviderOption.entries.forEach { option ->
@@ -455,7 +492,15 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                                 1.dp,
                                 if (settings.selectedProvider == option) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                             ),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch {
+                                        viewModel.settingsStore.setProvider(option)
+                                        savedBanner = "Active provider: ${option.displayName}"
+                                    }
+                                }
+                                .testTag("provider_option_${option.id}")
                         ) {
                             Row(
                                 modifier = Modifier
@@ -465,7 +510,12 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                             ) {
                                 RadioButton(
                                     selected = settings.selectedProvider == option,
-                                    onClick = { scope.launch { viewModel.settingsStore.setProvider(option) } }
+                                    onClick = {
+                                        scope.launch {
+                                            viewModel.settingsStore.setProvider(option)
+                                            savedBanner = "Active provider: ${option.displayName}"
+                                        }
+                                    }
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(option.displayName, style = MaterialTheme.typography.titleSmall)
@@ -478,61 +528,157 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
             }
         }
 
-        // OpenAI-Compatible Custom Provider Config (AES-GCM Keystore Encrypted)
+        // OpenAI-Compatible Custom Provider Config (AES-GCM Encrypted + Live Test)
         item {
             HarshGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("OpenAI-Compatible Provider (Encrypted)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("OpenAI-Compatible API Mode (Encrypted)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Text(
-                        "Connect OpenAI, OpenRouter, Groq, or a local Ollama server. API keys are encrypted locally using Android Keystore AES-256-GCM.",
+                        "Works independently without Firebase. Connect OpenAI, Groq, OpenRouter, or local Ollama. Keys are encrypted locally on device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(openAiPresets) { (name, url, model) ->
+                            AssistChip(
+                                onClick = {
+                                    customBaseUrl = url
+                                    customModelName = model
+                                    savedBanner = "Preset applied: $name ($model). Enter API key if required and tap Save."
+                                },
+                                label = { Text(name, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    val settingsFieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        cursorColor = MaterialTheme.colorScheme.primary,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
                     )
                     OutlinedTextField(
                         value = customBaseUrl,
                         onValueChange = { customBaseUrl = it },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                         label = { Text("Base URL") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        colors = settingsFieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_custom_base_url_input")
                     )
                     OutlinedTextField(
                         value = customModelName,
                         onValueChange = { customModelName = it },
-                        label = { Text("Model ID (e.g. gpt-4o-mini, llama-3.3-70b)") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        label = { Text("Model ID (e.g. gpt-4o-mini, llama-3.3-70b-versatile)") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        colors = settingsFieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_custom_model_input")
                     )
                     OutlinedTextField(
                         value = customApiKeyInput,
                         onValueChange = { customApiKeyInput = it },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                         label = {
-                            Text(if (settings.customApiKeyConfigured) "API Key (Configured — enter new key to replace)" else "API Key")
+                            Text(if (settings.customApiKeyConfigured) "API Key (Saved — enter new key to replace)" else "API Key (Optional for Local Ollama)")
                         },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                viewModel.settingsStore.saveCustomProvider(
-                                    baseUrl = customBaseUrl,
-                                    modelName = customModelName,
-                                    rawApiKey = customApiKeyInput.takeIf { it.isNotBlank() }
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showApiKey = !showApiKey },
+                                modifier = Modifier.testTag("settings_toggle_api_key_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showApiKey) "Hide API key" else "Show API key"
                                 )
-                                customApiKeyInput = ""
-                                savedBanner = "Saved encrypted OpenAI-compatible provider settings."
                             }
                         },
+                        singleLine = true,
+                        colors = settingsFieldColors,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("settings_save_custom_provider_button")
+                            .testTag("settings_custom_api_key_input")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Save Provider Configuration")
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val savedOk = viewModel.settingsStore.saveCustomProvider(
+                                        baseUrl = customBaseUrl,
+                                        modelName = customModelName,
+                                        rawApiKey = customApiKeyInput.takeIf { it.isNotBlank() },
+                                        activateProvider = true
+                                    )
+                                    customApiKeyInput = ""
+                                    savedBanner = if (savedOk) {
+                                        "Saved & activated OpenAI-Compatible API ($customModelName)."
+                                    } else {
+                                        "Saved URL & model, but local key encryption failed on this device."
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_save_custom_provider_button")
+                        ) {
+                            Text("Save & Use")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.testOpenAiConnection(customBaseUrl, customModelName, customApiKeyInput)
+                            },
+                            enabled = !isTestingOpenAi,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_test_openai_button")
+                        ) {
+                            if (isTestingOpenAi) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text("Test API")
+                            }
+                        }
+                    }
+                    if (settings.customApiKeyConfigured) {
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    viewModel.settingsStore.clearCustomApiKey()
+                                    savedBanner = "Cleared stored OpenAI-compatible API key."
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Clear Saved Key", color = MaterialTheme.colorScheme.secondary)
+                        }
+                    }
+                    openAiTestStatus?.let { (ok, msg) ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (ok) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ok) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
                     }
                 }
             }

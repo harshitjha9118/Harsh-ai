@@ -1,6 +1,7 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.core.FirebaseConfigStatus
 import com.example.data.local.AiProviderOption
@@ -38,8 +39,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
@@ -56,12 +59,18 @@ private val TRANSIENT_PHRASES = listOf(
 )
 
 class FirebaseNotConfiguredException(
-    message: String = "Firebase is not configured in this APK. Add valid app/google-services.json for package '${FirebaseConfigStatus.EXPECTED_PACKAGE_NAME}' (or set GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets) and rebuild, or switch provider to On-Device Offline / OpenAI-Compatible in Settings."
+    message: String = "Firebase is not configured in this APK for package '${FirebaseConfigStatus.EXPECTED_PACKAGE_NAME}'. Add app/google-services.json (or GOOGLE_SERVICES_JSON_BASE64 secret in GitHub Actions) for Gemini AI, or switch to On-Device Offline Mode / OpenAI-Compatible API in Settings."
 ) : IllegalStateException(message)
 
 class OfflineUnavailableException(
     message: String = "No internet connection and Auto Offline Fallback is disabled. Reconnect to the internet or enable Auto Offline Fallback in Settings."
 ) : IllegalStateException(message)
+
+data class OpenAiEndpointConfig(
+    val baseUrl: String = "https://api.openai.com/v1/",
+    val modelName: String = "gpt-4o-mini",
+    val apiKey: String = ""
+)
 
 data class ChatStreamChunk(
     val text: String,
@@ -100,13 +109,13 @@ data class VideoEditCommandPlan(
 class HarshAiEngine(
     private val webResearchService: WebResearchService = WebResearchService(),
     private val offlineEngine: OfflineAssistantEngine = OfflineAssistantEngine(),
-    private val firebaseReadyProvider: () -> Boolean = { FirebaseConfigStatus.isFirebaseReadyNow() }
-) {
-    private val httpClient = OkHttpClient.Builder()
+    private val firebaseReadyProvider: () -> Boolean = { FirebaseConfigStatus.isFirebaseReadyNow() },
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
-
+) {
     fun isFirebaseConfigured(): Boolean = firebaseReadyProvider()
 
     private fun requireFirebaseConfigured() {
@@ -184,21 +193,7 @@ class HarshAiEngine(
     private fun buildPlannerModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
-            systemInstruction = content {
-                text(
-                    """You are HARSH AI's Autonomous Agent Planner.
-Understand Hindi (Devanagari), Hinglish, and English commands (including multi-step continuous commands).
-Convert the user's request into concrete executable Android tool steps.
-Never invent unsupported tools. Set requiresConfirmation=true for COMPOSE_SMS, MAKE_CALL, or any sensitive operation.
-For SET_TIMER use seconds or minutes in input (e.g., '300|Tea timer'). For SET_ALARM use 'HH:MM|Label' (e.g., '06:30|Morning Gym').
-For SET_REMINDER use 'Title|Details'. For VOLUME_CONTROL use 'UP', 'DOWN', 'MUTE', or 'MAX'.
-For MEDIA_CONTROL use 'PLAY_PAUSE', 'NEXT', 'PREVIOUS'.
-For OPEN_APP put the app name (e.g., 'WhatsApp', 'YouTube', 'Camera', 'Settings', 'Chrome').
-For photo editing or passport photo requests use OPEN_PHOTO_STUDIO with the exact instruction.
-For video editing or reel requests use OPEN_VIDEO_STUDIO with the exact instruction.
-For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREATE_EXCEL_SHEET / CREATE_PPT_DECK / CREATE_POSTER / CREATE_LOGO / CREATE_THUMBNAIL put concise title and details."""
-                )
-            },
+            systemInstruction = content { text(PLANNER_SYSTEM_PROMPT) },
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = plannerSchema
@@ -293,12 +288,12 @@ For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREA
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) } to false
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(AI_TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            safeLogW("Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientFailure(e)) throw e
-            Log.w(AI_TAG, "Primary model transient failure; failing over", e)
+            safeLogW("Primary model transient failure; failing over", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) } to true
     }
@@ -323,12 +318,36 @@ For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREA
     }
 
     /**
+     * Tests an OpenAI-compatible API endpoint live from Settings and returns latency + short reply or exact error.
+     */
+    suspend fun testOpenAiConnection(config: OpenAiEndpointConfig): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            validateOpenAiConfig(config)
+            val start = System.currentTimeMillis()
+            val reply = executeOpenAiUnary(
+                config = config,
+                systemPrompt = "You are a connectivity test responder. Reply with 'OK' and nothing else.",
+                userPrompt = "Reply OK",
+                maxTokens = 24
+            )
+            val elapsedMs = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            Result.success("Connected to ${config.modelName} (${elapsedMs}ms): ${reply.take(80)}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            safeLogE("OpenAI-compatible connection test failed", e)
+            Result.failure(IllegalStateException(formatAiError(e), e))
+        }
+    }
+
+    /**
      * Streams AI chat responses across Gemini (Firebase AI Logic), OpenAI-compatible API,
      * or On-Device Offline Engine.
      *
      * Strict routing guarantees:
      * - Offline mode ONLY activates when explicitly selected OR (!isOnline && autoOfflineFallback).
      * - Missing Firebase config NEVER silently falls back to offline mode; throws FirebaseNotConfiguredException.
+     * - OpenAI-Compatible mode connects directly without requiring Firebase.
      * - Every emitted ChatStreamChunk carries the truthful providerName and isOffline flag.
      */
     fun streamChatResponse(
@@ -356,7 +375,15 @@ For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREA
         }
 
         // 2. Genuine offline state handling
-        if (!isOnline) {
+        val openAiConfig = OpenAiEndpointConfig(
+            baseUrl = settings.customBaseUrl,
+            modelName = settings.customModelName,
+            apiKey = customApiKey
+        )
+        val allowLocalLanOffline = settings.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE &&
+            isLocalEndpoint(openAiConfig.baseUrl)
+
+        if (!isOnline && !allowLocalLanOffline) {
             if (settings.autoOfflineFallback) {
                 emit(
                     ChatStreamChunk(
@@ -373,7 +400,7 @@ For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREA
 
         // 3. Optional Live Web Research enrichment
         var enrichedPrompt = prompt
-        if (useWebResearch && settings.webResearchEnabled) {
+        if (useWebResearch && settings.webResearchEnabled && isOnline) {
             val searchRes = webResearchService.searchWeb(prompt, maxResults = 4).getOrNull().orEmpty()
             if (searchRes.isNotEmpty()) {
                 val contextBlock = searchRes.joinToString("\n") { item ->
@@ -398,19 +425,16 @@ $enrichedPrompt"""
 
         val systemPrompt = buildSystemPrompt(settings, memories)
 
-        // 4. OpenAI-Compatible Provider streaming
+        // 4. OpenAI-Compatible Provider streaming (works completely independently of Firebase)
         if (settings.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
-            if (customApiKey.isBlank()) {
-                throw IllegalStateException("OpenAI-compatible API key is not configured. Add it in Settings or switch to Gemini 4 Hydrogen.")
-            }
-            val providerTitle = "OpenAI-Compatible (${settings.customModelName})"
+            validateOpenAiConfig(openAiConfig)
+            val providerTitle = "OpenAI-Compatible (${openAiConfig.modelName})"
             streamOpenAiCompatible(
-                baseUrl = settings.customBaseUrl,
-                apiKey = customApiKey,
-                modelName = settings.customModelName,
+                config = openAiConfig,
                 systemPrompt = systemPrompt,
                 history = history,
-                userPrompt = enrichedPrompt
+                userPrompt = enrichedPrompt,
+                attachedImage = attachedImage
             ).collect { chunk ->
                 emit(ChatStreamChunk(text = chunk, providerName = providerTitle, isOffline = false))
             }
@@ -477,15 +501,15 @@ $enrichedPrompt"""
             if (primaryModelName == AiProviderOption.GEMINI_FLASH_LITE.modelId) {
                 throw IllegalStateException(formatAiError(e), e)
             }
-            Log.w(AI_TAG, "Primary stream timed out; failing over to gemini-3.5-flash-lite", e)
+            safeLogW("Primary stream timed out; failing over to gemini-3.5-flash-lite", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientFailure(e) || primaryModelName == AiProviderOption.GEMINI_FLASH_LITE.modelId) {
-                Log.e(AI_TAG, "Gemini stream failed (non-transient)", e)
+                safeLogE("Gemini stream failed (non-transient)", e)
                 throw IllegalStateException(formatAiError(e), e)
             }
-            Log.w(AI_TAG, "Primary stream transient error; failing over to gemini-3.5-flash-lite", e)
+            safeLogW("Primary stream transient error; failing over to gemini-3.5-flash-lite", e)
         }
 
         if (!succeeded) {
@@ -518,7 +542,7 @@ $enrichedPrompt"""
                 }
                 throw e
             } catch (e: Exception) {
-                Log.e(AI_TAG, "Gemini fallback stream failed", e)
+                safeLogE("Gemini fallback stream failed", e)
                 throw IllegalStateException(formatAiError(e), e)
             }
         }
@@ -528,63 +552,118 @@ $enrichedPrompt"""
         }
     }.flowOn(Dispatchers.IO)
 
+    private fun validateOpenAiConfig(config: OpenAiEndpointConfig) {
+        val url = resolveChatCompletionsUrl(config.baseUrl)
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            throw IllegalStateException("Invalid OpenAI-compatible Base URL. Must start with https:// or http:// (e.g. https://api.openai.com/v1/).")
+        }
+        if (config.modelName.isBlank()) {
+            throw IllegalStateException("OpenAI-compatible Model ID cannot be empty (e.g. gpt-4o-mini or llama-3.3-70b-versatile).")
+        }
+        if (config.apiKey.isBlank() && !isLocalEndpoint(config.baseUrl)) {
+            throw IllegalStateException("OpenAI-compatible API key is missing. Add your API key in Settings (local Ollama URLs do not require a key).")
+        }
+    }
+
     private fun streamOpenAiCompatible(
-        baseUrl: String,
-        apiKey: String,
-        modelName: String,
+        config: OpenAiEndpointConfig,
         systemPrompt: String,
         history: List<LocalMessageEntity>,
-        userPrompt: String
+        userPrompt: String,
+        attachedImage: Bitmap? = null
     ): Flow<String> = flow {
-        val url = baseUrl.trimEnd('/') + "/chat/completions"
+        val url = resolveChatCompletionsUrl(config.baseUrl)
         val messagesJson = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
             history.takeLast(10).forEach { msg ->
-                put(
-                    JSONObject()
-                        .put("role", if (msg.role == "user") "user" else "assistant")
-                        .put("content", msg.content)
-                )
+                if (msg.content.isNotBlank()) {
+                    put(
+                        JSONObject()
+                            .put("role", if (msg.role == "user") "user" else "assistant")
+                            .put("content", msg.content)
+                    )
+                }
             }
-            put(JSONObject().put("role", "user").put("content", userPrompt))
+            if (attachedImage != null) {
+                val baos = ByteArrayOutputStream()
+                attachedImage.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                val parts = JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", userPrompt))
+                    .put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                    )
+                put(JSONObject().put("role", "user").put("content", parts))
+            } else {
+                put(JSONObject().put("role", "user").put("content", userPrompt))
+            }
         }
         val payload = JSONObject()
-            .put("model", modelName)
+            .put("model", config.modelName.trim())
             .put("stream", true)
             .put("messages", messagesJson)
 
-        val request = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
-            .header("Authorization", "Bearer $apiKey")
             .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+        if (config.apiKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
+        }
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
-                val errBody = response.body?.string().orEmpty().take(300)
-                throw IllegalStateException("OpenAI-compatible API error (${response.code}): $errBody")
+                val errBody = response.body?.string().orEmpty().take(350)
+                throw IllegalStateException("OpenAI-compatible API error (HTTP ${response.code}): ${extractApiErrorDetail(errBody)}")
             }
-            val body = response.body ?: throw IllegalStateException("Empty response body from provider")
+            val body = response.body ?: throw IllegalStateException("Empty response body from provider.")
+            val contentType = response.header("Content-Type").orEmpty().lowercase()
+
+            // Support endpoints that return standard non-streaming JSON even when stream=true
+            if (contentType.contains("application/json")) {
+                val raw = body.string()
+                val text = extractOpenAiMessageText(raw)
+                if (text.isBlank()) {
+                    throw IllegalStateException("Provider returned empty completion.")
+                }
+                emit(text)
+                return@use
+            }
+
             val reader = BufferedReader(InputStreamReader(body.byteStream()))
             val accumulated = StringBuilder()
+            val rawLines = StringBuilder()
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 val trimmed = line!!.trim()
-                if (!trimmed.startsWith("data:")) continue
+                if (trimmed.isEmpty()) continue
+                if (!trimmed.startsWith("data:")) {
+                    if (rawLines.length < 16_000) rawLines.append(trimmed)
+                    continue
+                }
                 val data = trimmed.removePrefix("data:").trim()
                 if (data == "[DONE]") break
                 try {
                     val obj = JSONObject(data)
-                    val delta = obj.optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("delta")
-                        ?.optString("content")
-                    if (!delta.isNullOrEmpty()) {
+                    val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                    val delta = choice?.optJSONObject("delta")?.optString("content").orEmpty()
+                        .ifEmpty { choice?.optJSONObject("message")?.optString("content").orEmpty() }
+                    if (delta.isNotEmpty()) {
                         accumulated.append(delta)
                         emit(accumulated.toString())
                     }
                 } catch (_: Exception) {
+                }
+            }
+            // Fallback if server ignored SSE prefix and emitted plain JSON body
+            if (accumulated.isEmpty() && rawLines.isNotEmpty()) {
+                val parsed = extractOpenAiMessageText(rawLines.toString())
+                if (parsed.isNotBlank()) {
+                    accumulated.append(parsed)
+                    emit(parsed)
                 }
             }
             if (accumulated.isEmpty()) {
@@ -593,8 +672,43 @@ $enrichedPrompt"""
         }
     }
 
+    private fun executeOpenAiUnary(
+        config: OpenAiEndpointConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int = 1500
+    ): String {
+        val url = resolveChatCompletionsUrl(config.baseUrl)
+        val messagesJson = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", userPrompt))
+        val payload = JSONObject()
+            .put("model", config.modelName.trim())
+            .put("stream", false)
+            .put("max_tokens", maxTokens)
+            .put("messages", messagesJson)
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+        if (config.apiKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException("OpenAI-compatible API error (HTTP ${response.code}): ${extractApiErrorDetail(raw.take(350))}")
+            }
+            val text = extractOpenAiMessageText(raw)
+            if (text.isBlank()) throw IllegalStateException("OpenAI-compatible provider returned empty output.")
+            return text
+        }
+    }
+
     /**
-     * Structured JSON autonomous agent planning via Gemini.
+     * Structured JSON autonomous agent planning via Gemini, OpenAI-Compatible API, or On-Device Offline Planner.
      * Uses offline deterministic planner ONLY when offline with auto-fallback or explicit Offline mode.
      * When online with Gemini selected and Firebase config missing, returns Result.failure(FirebaseNotConfiguredException).
      */
@@ -602,16 +716,42 @@ $enrichedPrompt"""
         command: String,
         isOnline: Boolean,
         autoOfflineFallback: Boolean = true,
-        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN
+        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN,
+        openAiConfig: OpenAiEndpointConfig = OpenAiEndpointConfig()
     ): Result<PlannedAgentWorkflow> = withContext(Dispatchers.IO) {
         if (selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
             return@withContext Result.success(buildOfflineWorkflowPlan(command))
         }
-        if (!isOnline) {
+        val allowLocalLan = selectedProvider == AiProviderOption.OPENAI_COMPATIBLE &&
+            isLocalEndpoint(openAiConfig.baseUrl)
+        if (!isOnline && !allowLocalLan) {
             return@withContext if (autoOfflineFallback) {
                 Result.success(buildOfflineWorkflowPlan(command))
             } else {
                 Result.failure(OfflineUnavailableException())
+            }
+        }
+        if (selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
+            return@withContext try {
+                validateOpenAiConfig(openAiConfig)
+                val prompt = """Return ONLY valid JSON (no markdown fences) matching:
+{"intentSummary":"...","missingInputQuestion":"","steps":[{"title":"...","tool":"TOOL_NAME","input":"...","requiresConfirmation":false}]}
+Supported tools: WEB_SEARCH, AI_GENERATE, CREATE_PDF, CREATE_WEDDING_INVITE, CREATE_INVOICE, CREATE_WORD_DOC, CREATE_EXCEL_SHEET, CREATE_PPT_DECK, CREATE_POSTER, CREATE_LOGO, CREATE_THUMBNAIL, OPEN_APP, SET_ALARM, SET_TIMER, SET_REMINDER, VOLUME_CONTROL, MEDIA_CONTROL, OPEN_WIFI_SETTINGS, OPEN_BLUETOOTH_SETTINGS, COMPOSE_SMS, MAKE_CALL, SAVE_MEMORY, READ_NOTIFICATIONS, OPEN_PHOTO_STUDIO, OPEN_VIDEO_STUDIO, OPEN_DOCUMENT_STUDIO, SHARE_LAST_FILE.
+User command: "$command""""
+                val raw = withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeOpenAiUnary(openAiConfig, PLANNER_SYSTEM_PROMPT, prompt, maxTokens = 1400)
+                }
+                parsePlannerJson(
+                    jsonString = extractJsonObject(raw),
+                    command = command,
+                    plannerSource = "OpenAI-Compatible (${openAiConfig.modelName})"
+                )
+            } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) Result.failure(IllegalStateException(formatAiError(e), e))
+                else throw e
+            } catch (e: Exception) {
+                safeLogE("OpenAI-compatible autonomous planning failed", e)
+                Result.failure(IllegalStateException(formatAiError(e), e))
             }
         }
         if (!isFirebaseConfigured()) {
@@ -630,32 +770,11 @@ $enrichedPrompt"""
             if (jsonString.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Gemini planner returned empty JSON."))
             }
-            val root = JSONObject(jsonString)
-            val intentSummary = root.optString("intentSummary", command)
-            val missingInput = root.optString("missingInputQuestion", "")
-            val stepsArr = root.optJSONArray("steps") ?: JSONArray()
-            val steps = (0 until stepsArr.length()).mapNotNull { idx ->
-                val obj = stepsArr.optJSONObject(idx) ?: return@mapNotNull null
-                PlannedAgentStep(
-                    title = obj.optString("title", "Execute step ${idx + 1}"),
-                    tool = obj.optString("tool", "AI_GENERATE"),
-                    input = obj.optString("input", command),
-                    requiresConfirmation = obj.optBoolean("requiresConfirmation", false)
-                )
-            }
-            if (steps.isEmpty()) {
-                Result.failure(IllegalStateException("Gemini planner returned no executable steps."))
-            } else {
-                Result.success(
-                    PlannedAgentWorkflow(
-                        intentSummary = intentSummary,
-                        missingInputQuestion = missingInput,
-                        steps = steps,
-                        plannerSource = if (usedFallback) "Gemini 3.5 Flash-Lite (Failover)" else "Gemini 4 Hydrogen",
-                        isOfflinePlan = false
-                    )
-                )
-            }
+            parsePlannerJson(
+                jsonString = jsonString,
+                command = command,
+                plannerSource = if (usedFallback) "Gemini 3.5 Flash-Lite (Failover)" else "Gemini 4 Hydrogen"
+            )
         } catch (e: CancellationException) {
             if (e is TimeoutCancellationException) {
                 Result.failure(IllegalStateException(formatAiError(e), e))
@@ -663,8 +782,41 @@ $enrichedPrompt"""
                 throw e
             }
         } catch (e: Exception) {
-            Log.e(AI_TAG, "Autonomous planning failed", e)
+            safeLogE("Autonomous planning failed", e)
             Result.failure(IllegalStateException(formatAiError(e), e))
+        }
+    }
+
+    private fun parsePlannerJson(
+        jsonString: String,
+        command: String,
+        plannerSource: String
+    ): Result<PlannedAgentWorkflow> {
+        val root = JSONObject(jsonString)
+        val intentSummary = root.optString("intentSummary", command)
+        val missingInput = root.optString("missingInputQuestion", "")
+        val stepsArr = root.optJSONArray("steps") ?: JSONArray()
+        val steps = (0 until stepsArr.length()).mapNotNull { idx ->
+            val obj = stepsArr.optJSONObject(idx) ?: return@mapNotNull null
+            PlannedAgentStep(
+                title = obj.optString("title", "Execute step ${idx + 1}"),
+                tool = obj.optString("tool", "AI_GENERATE"),
+                input = obj.optString("input", command),
+                requiresConfirmation = obj.optBoolean("requiresConfirmation", false)
+            )
+        }
+        return if (steps.isEmpty()) {
+            Result.failure(IllegalStateException("$plannerSource returned no executable steps."))
+        } else {
+            Result.success(
+                PlannedAgentWorkflow(
+                    intentSummary = intentSummary,
+                    missingInputQuestion = missingInput,
+                    steps = steps,
+                    plannerSource = plannerSource,
+                    isOfflinePlan = false
+                )
+            )
         }
     }
 
@@ -769,16 +921,55 @@ $enrichedPrompt"""
         command: String,
         isOnline: Boolean,
         autoOfflineFallback: Boolean = true,
-        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN
+        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN,
+        openAiConfig: OpenAiEndpointConfig = OpenAiEndpointConfig()
     ): Result<VideoEditCommandPlan> = withContext(Dispatchers.IO) {
         if (selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
             return@withContext Result.success(parseVideoCommandLocally(command))
         }
-        if (!isOnline) {
+        val allowLocalLan = selectedProvider == AiProviderOption.OPENAI_COMPATIBLE &&
+            isLocalEndpoint(openAiConfig.baseUrl)
+        if (!isOnline && !allowLocalLan) {
             return@withContext if (autoOfflineFallback) {
                 Result.success(parseVideoCommandLocally(command))
             } else {
                 Result.failure(OfflineUnavailableException())
+            }
+        }
+        if (selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
+            return@withContext try {
+                validateOpenAiConfig(openAiConfig)
+                val prompt = """Parse this natural-language video editing command into ONLY valid JSON (no markdown fences):
+{"startSec":0,"endSec":0,"speed":1.0,"filterPreset":"NONE|CINEMATIC|VIVID|NOIR|WARM_GOLD","aspectPreset":"ORIGINAL|REEL_9_16|SQUARE_1_1|LANDSCAPE_16_9","subtitleLanguage":"NONE|HINDI|ENGLISH","subtitleOverlayText":"","summary":"..."}
+Command: "$command""""
+                val raw = withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeOpenAiUnary(
+                        config = openAiConfig,
+                        systemPrompt = "You are a precise Media3 video editing parameter parser. Output valid JSON only.",
+                        userPrompt = prompt,
+                        maxTokens = 600
+                    )
+                }
+                val json = JSONObject(extractJsonObject(raw))
+                Result.success(
+                    VideoEditCommandPlan(
+                        startSec = json.optDouble("startSec", 0.0).toFloat().coerceAtLeast(0f),
+                        endSec = json.optDouble("endSec", 0.0).toFloat().coerceAtLeast(0f),
+                        speed = json.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 3.0f),
+                        filterPreset = json.optString("filterPreset", "NONE"),
+                        aspectPreset = json.optString("aspectPreset", "ORIGINAL"),
+                        subtitleLanguage = json.optString("subtitleLanguage", "NONE"),
+                        subtitleOverlayText = json.optString("subtitleOverlayText", ""),
+                        summary = json.optString("summary", "Applied OpenAI-compatible video edit parameters."),
+                        isOfflineParsed = false
+                    )
+                )
+            } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) Result.failure(IllegalStateException(formatAiError(e), e))
+                else throw e
+            } catch (e: Exception) {
+                safeLogE("OpenAI-compatible video command parsing failed", e)
+                Result.failure(IllegalStateException(formatAiError(e), e))
             }
         }
         if (!isFirebaseConfigured()) {
@@ -822,7 +1013,7 @@ Examples:
                 throw e
             }
         } catch (e: Exception) {
-            Log.e(AI_TAG, "Gemini video command parsing failed", e)
+            safeLogE("Gemini video command parsing failed", e)
             Result.failure(IllegalStateException(formatAiError(e), e))
         }
     }
@@ -921,28 +1112,52 @@ ONLY modify the exact elements requested below:
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(AI_TAG, "Gemini image edit/generation failed", e)
+            safeLogE("Gemini image edit/generation failed", e)
             Result.failure(IllegalStateException(formatAiError(e), e))
         }
     }
 
     /**
-     * Generates rich creative copy (wedding invitation, invoice items, script, poster text) via Gemini.
+     * Generates rich creative copy (wedding invitation, invoice items, script, poster text)
+     * via Gemini, OpenAI-Compatible API, or On-Device Offline Engine.
      */
     suspend fun generateQuickText(
         prompt: String,
         isOnline: Boolean,
         autoOfflineFallback: Boolean = true,
-        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN
+        selectedProvider: AiProviderOption = AiProviderOption.GEMINI_HYDROGEN,
+        openAiConfig: OpenAiEndpointConfig = OpenAiEndpointConfig()
     ): Result<String> = withContext(Dispatchers.IO) {
         if (selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
             return@withContext Result.success(offlineEngine.respond(prompt, emptyList(), "Hinglish"))
         }
-        if (!isOnline) {
+        val allowLocalLan = selectedProvider == AiProviderOption.OPENAI_COMPATIBLE &&
+            isLocalEndpoint(openAiConfig.baseUrl)
+        if (!isOnline && !allowLocalLan) {
             return@withContext if (autoOfflineFallback) {
                 Result.success(offlineEngine.respond(prompt, emptyList(), "Hinglish"))
             } else {
                 Result.failure(OfflineUnavailableException())
+            }
+        }
+        if (selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
+            return@withContext try {
+                validateOpenAiConfig(openAiConfig)
+                val out = withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeOpenAiUnary(
+                        config = openAiConfig,
+                        systemPrompt = "You are Harsh AI Creative Writer. Output clean, ready-to-print text in the user's language (Hindi/Hinglish/English) without meta-commentary.",
+                        userPrompt = prompt,
+                        maxTokens = 1500
+                    )
+                }
+                Result.success(out.trim())
+            } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) Result.failure(IllegalStateException(formatAiError(e), e))
+                else throw e
+            } catch (e: Exception) {
+                safeLogE("OpenAI-compatible quick text failed", e)
+                Result.failure(IllegalStateException(formatAiError(e), e))
             }
         }
         if (!isFirebaseConfigured()) {
@@ -973,13 +1188,25 @@ ONLY modify the exact elements requested below:
                 throw e
             }
         } catch (e: Exception) {
-            Log.e(AI_TAG, "Gemini quick text generation failed", e)
+            safeLogE("Gemini quick text generation failed", e)
             Result.failure(IllegalStateException(formatAiError(e), e))
         }
     }
 
     companion object {
         const val IMAGE_MODEL_ID = "gemini-nano-banana-2.1"
+
+        private val PLANNER_SYSTEM_PROMPT = """You are HARSH AI's Autonomous Agent Planner.
+Understand Hindi (Devanagari), Hinglish, and English commands (including multi-step continuous commands).
+Convert the user's request into concrete executable Android tool steps.
+Never invent unsupported tools. Set requiresConfirmation=true for COMPOSE_SMS, MAKE_CALL, or any sensitive operation.
+For SET_TIMER use seconds or minutes in input (e.g., '300|Tea timer'). For SET_ALARM use 'HH:MM|Label' (e.g., '06:30|Morning Gym').
+For SET_REMINDER use 'Title|Details'. For VOLUME_CONTROL use 'UP', 'DOWN', 'MUTE', or 'MAX'.
+For MEDIA_CONTROL use 'PLAY_PAUSE', 'NEXT', 'PREVIOUS'.
+For OPEN_APP put the app name (e.g., 'WhatsApp', 'YouTube', 'Camera', 'Settings', 'Chrome').
+For photo editing or passport photo requests use OPEN_PHOTO_STUDIO with the exact instruction.
+For video editing or reel requests use OPEN_VIDEO_STUDIO with the exact instruction.
+For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREATE_EXCEL_SHEET / CREATE_PPT_DECK / CREATE_POSTER / CREATE_LOGO / CREATE_THUMBNAIL put concise title and details."""
 
         fun thinkingLevelFor(provider: AiProviderOption): ThinkingLevel = when (provider) {
             AiProviderOption.GEMINI_FLASH_LITE -> ThinkingLevel.MINIMAL
@@ -988,33 +1215,102 @@ ONLY modify the exact elements requested below:
             else -> ThinkingLevel.LOW
         }
 
+        fun resolveChatCompletionsUrl(rawBaseUrl: String): String {
+            val trimmed = rawBaseUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            return if (trimmed.endsWith("/chat/completions", ignoreCase = true)) {
+                trimmed
+            } else {
+                "$trimmed/chat/completions"
+            }
+        }
+
+        fun isLocalEndpoint(rawBaseUrl: String): Boolean {
+            return try {
+                val host = URI(rawBaseUrl.trim()).host?.lowercase().orEmpty()
+                host == "localhost" ||
+                    host == "127.0.0.1" ||
+                    host == "10.0.2.2" ||
+                    host.startsWith("192.168.") ||
+                    host.startsWith("10.")
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun extractOpenAiMessageText(rawJson: String): String {
+            return try {
+                val obj = JSONObject(rawJson)
+                val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                val msg = choice?.optJSONObject("message")
+                val contentStr = msg?.optString("content").orEmpty()
+                if (contentStr.isNotBlank()) return contentStr
+                val deltaStr = choice?.optJSONObject("delta")?.optString("content").orEmpty()
+                if (deltaStr.isNotBlank()) return deltaStr
+                obj.optString("output_text").orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        private fun extractApiErrorDetail(raw: String): String {
+            return try {
+                val obj = JSONObject(raw)
+                obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: obj.optString("message").takeIf { it.isNotBlank() }
+                    ?: raw
+            } catch (_: Exception) {
+                raw.ifBlank { "Request rejected by endpoint." }
+            }
+        }
+
+        private fun extractJsonObject(raw: String): String {
+            val trimmed = raw.trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val start = trimmed.indexOf('{')
+            val end = trimmed.lastIndexOf('}')
+            return if (start >= 0 && end > start) trimmed.substring(start, end + 1) else trimmed
+        }
+
         fun formatAiError(error: Throwable): String {
             if (error is FirebaseNotConfiguredException || error is OfflineUnavailableException) {
                 return error.message ?: "AI connection unavailable."
             }
             if (error is TimeoutCancellationException) {
-                return "Gemini request timed out. Check your internet speed and try again."
+                return "AI request timed out. Check your internet speed and try again."
             }
             if (error is QuotaExceededException) {
                 return "Gemini quota or rate limit reached (HTTP 429). Wait a moment or switch to Gemini 3.5 Flash-Lite."
             }
             if (error is UnknownHostException || error is SocketTimeoutException) {
-                return "Unable to reach Gemini servers. Check your internet connection."
+                return "Unable to reach AI server. Check your internet connection or API Base URL."
             }
             val raw = error.message.orEmpty()
             val lower = raw.lowercase()
             return when {
                 "app check" in lower || "403" in lower ->
-                    "Gemini request blocked by Firebase App Check (HTTP 403). Ensure app/google-services.json matches '${FirebaseConfigStatus.EXPECTED_PACKAGE_NAME}' and App Check attestation is registered for this build."
+                    "Gemini request blocked by Firebase App Check (HTTP 403). Ensure app/google-services.json matches '${FirebaseConfigStatus.EXPECTED_PACKAGE_NAME}' and App Check attestation is registered, or switch to OpenAI-Compatible / Offline Mode in Settings."
                 "not initialized" in lower || "firebaseapp" in lower ->
                     FirebaseNotConfiguredException().message!!
+                "401" in lower && "openai" in lower ->
+                    "OpenAI-compatible API rejected your API key (HTTP 401). Check your API key in Settings."
                 "429" in lower || "quota" in lower || "resource_exhausted" in lower ->
-                    "Gemini rate limit / quota exceeded (HTTP 429). Retry shortly or use Gemini 3.5 Flash-Lite."
+                    "AI rate limit / quota exceeded (HTTP 429). Retry shortly or switch provider in Settings."
                 "400" in lower ->
-                    "Gemini rejected the request parameters (HTTP 400): $raw"
+                    "AI provider rejected request parameters (HTTP 400): $raw"
                 raw.isNotBlank() -> raw
-                else -> "Gemini request failed. Please try again."
+                else -> "AI request failed. Please try again."
             }
+        }
+        private fun safeLogW(message: String, error: Throwable? = null) {
+            runCatching { Log.w(AI_TAG, message, error) }
+        }
+
+        private fun safeLogE(message: String, error: Throwable? = null) {
+            runCatching { Log.e(AI_TAG, message, error) }
         }
     }
 }

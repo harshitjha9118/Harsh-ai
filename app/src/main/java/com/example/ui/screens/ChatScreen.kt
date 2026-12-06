@@ -15,13 +15,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -63,8 +67,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -74,7 +80,9 @@ import com.example.ui.HarshAppViewModel
 import com.example.ui.components.AnimatedHarshOrb
 import com.example.ui.components.CameraXCaptureDialog
 import com.example.ui.components.ConnectivityBadge
+import com.example.ui.components.FirebaseSetupGuideCard
 import com.example.ui.components.OrbMode
+import com.example.ui.components.isFirebaseMissingMessage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,7 +123,10 @@ fun ChatScreen(
         if (granted) showCameraDialog = true
     }
 
-    LaunchedEffect(messages.size, streamingText.length) {
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+
+    LaunchedEffect(messages.size, streamingText.length, imeBottomPx) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
@@ -190,8 +201,18 @@ fun ChatScreen(
             }
         }
 
-        // Error Banner
-        if (chatError != null) {
+        // Non-blocking Setup Guide or Error Banner
+        val showFirebaseGuide = viewModel.shouldShowFirebaseSetupGuide(settings, firebaseStatus) ||
+            isFirebaseMissingMessage(chatError)
+        if (showFirebaseGuide) {
+            FirebaseSetupGuideCard(
+                packageName = firebaseStatus.packageName,
+                onUseOfflineMode = { viewModel.switchToOfflineMode() },
+                onOpenSettings = { viewModel.navigateToSettings() },
+                compact = true,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        } else if (chatError != null) {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 shape = RoundedCornerShape(12.dp),
@@ -330,19 +351,41 @@ fun ChatScreen(
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
                     placeholder = {
                         Text(
                             "Ask Harsh AI in Hindi, Hinglish or English...",
                             style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     },
+                    minLines = 1,
                     maxLines = 4,
                     shape = RoundedCornerShape(22.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (inputText.isNotBlank() && !isStreaming) {
+                                val prompt = inputText
+                                inputText = ""
+                                viewModel.sendChatMessage(prompt)
+                            }
+                        }
+                    ),
                     colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        cursorColor = MaterialTheme.colorScheme.primary,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
                     ),
                     modifier = Modifier
                         .weight(1f)

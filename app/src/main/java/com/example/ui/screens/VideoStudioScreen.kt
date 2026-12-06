@@ -59,7 +59,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.example.ui.HarshAppViewModel
+import com.example.ui.components.FirebaseSetupGuideCard
 import com.example.ui.components.HarshGlassCard
+import com.example.ui.components.isFirebaseMissingMessage
 
 @Composable
 fun VideoStudioScreen(viewModel: HarshAppViewModel) {
@@ -329,8 +331,16 @@ fun VideoStudioScreen(viewModel: HarshAppViewModel) {
         }
         if (state.errorMessage != null) {
             item {
-                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                    Text(state.errorMessage!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(10.dp))
+                if (isFirebaseMissingMessage(state.errorMessage)) {
+                    FirebaseSetupGuideCard(
+                        onUseOfflineMode = { viewModel.switchToOfflineMode() },
+                        onOpenSettings = { viewModel.navigateToSettings() },
+                        compact = true
+                    )
+                } else {
+                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text(state.errorMessage!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(10.dp))
+                    }
                 }
             }
         }

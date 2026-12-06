@@ -15,6 +15,7 @@ import com.example.agent.CommandRouter
 import com.example.agent.LiveAgentUiState
 import com.example.agent.RoutedCommand
 import com.example.ai.HarshAiEngine
+import com.example.ai.OpenAiEndpointConfig
 import com.example.ai.PlannedAgentStep
 import com.example.ai.PlannedAgentWorkflow
 import com.example.ai.WebResearchService
@@ -150,12 +151,53 @@ class HarshAppViewModel(
     private val _pendingNavigationRoute = MutableStateFlow<String?>(null)
     val pendingNavigationRoute: StateFlow<String?> = _pendingNavigationRoute.asStateFlow()
 
+    private val _openAiTestStatus = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val openAiTestStatus: StateFlow<Pair<Boolean, String>?> = _openAiTestStatus.asStateFlow()
+
+    private val _isTestingOpenAi = MutableStateFlow(false)
+    val isTestingOpenAi: StateFlow<Boolean> = _isTestingOpenAi.asStateFlow()
+
     fun refreshFirebaseStatus() {
         _firebaseStatus.value = FirebaseConfigStatus.inspect(appContext)
     }
 
     fun consumePendingNavigation() {
         _pendingNavigationRoute.value = null
+    }
+
+    fun navigateToSettings() {
+        _pendingNavigationRoute.value = HarshRoutes.SETTINGS
+    }
+
+    fun switchToOfflineMode() {
+        viewModelScope.launch {
+            settingsStore.setProvider(AiProviderOption.OFFLINE_LOCAL)
+            _chatError.value = null
+            _photoState.value = _photoState.value.copy(errorMessage = null)
+            _videoState.value = _videoState.value.copy(errorMessage = null)
+            _docState.value = _docState.value.copy(errorMessage = null)
+        }
+    }
+
+    fun testOpenAiConnection(baseUrl: String, modelName: String, rawApiKeyInput: String) {
+        if (_isTestingOpenAi.value) return
+        viewModelScope.launch {
+            _isTestingOpenAi.value = true
+            _openAiTestStatus.value = null
+            val storedKey = settingsStore.decryptedCustomApiKeyFlow.first()
+            val effectiveKey = rawApiKeyInput.trim().ifBlank { storedKey }
+            val cfg = OpenAiEndpointConfig(
+                baseUrl = baseUrl.trim(),
+                modelName = modelName.trim(),
+                apiKey = effectiveKey
+            )
+            val res = aiEngine.testOpenAiConnection(cfg)
+            _openAiTestStatus.value = res.fold(
+                onSuccess = { msg -> true to msg },
+                onFailure = { err -> false to (err.localizedMessage ?: "Connection test failed.") }
+            )
+            _isTestingOpenAi.value = false
+        }
     }
 
     fun clearPendingStudioInputs() {
@@ -168,9 +210,11 @@ class HarshAppViewModel(
      */
     fun resolveConnectionBadge(online: Boolean, s: HarshSettings, fb: FirebaseStatusSnapshot): Pair<String, Boolean> {
         if (s.selectedProvider == AiProviderOption.OFFLINE_LOCAL) {
-            return "Offline Mode (Selected)" to false
+            return "On-Device Offline Mode" to false
         }
-        if (!online) {
+        val localApi = s.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE &&
+            HarshAiEngine.isLocalEndpoint(s.customBaseUrl)
+        if (!online && !localApi) {
             return if (s.autoOfflineFallback) {
                 "Offline • Auto Fallback" to false
             } else {
@@ -178,17 +222,21 @@ class HarshAppViewModel(
             }
         }
         if (s.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
-            return if (s.customApiKeyConfigured) {
+            return if (s.customApiKeyConfigured || localApi) {
                 "Online • ${s.customModelName}" to false
             } else {
-                "Setup Needed • API Key Missing" to true
+                "Setup Needed • OpenAI API Key" to false
             }
         }
         return if (fb.isGeminiReady) {
             "Online • ${s.selectedProvider.displayName}" to false
         } else {
-            "Setup Needed • Firebase Missing" to true
+            "Firebase Optional • Tap Settings" to false
         }
+    }
+
+    fun shouldShowFirebaseSetupGuide(s: HarshSettings = settings.value, fb: FirebaseStatusSnapshot = _firebaseStatus.value): Boolean {
+        return s.selectedProvider.isGemini && !fb.isGeminiReady
     }
 
     // --- Chat State ---
@@ -674,29 +722,38 @@ class HarshAppViewModel(
         prebuiltPlan: PlannedAgentWorkflow? = null,
         speakOutcome: Boolean = false
     ) {
-        refreshFirebaseStatus()
-        val online = connectivityObserver.isOnlineNow()
-        val currentSettings = settings.value
-        agentEngine.enqueueOrRun(
-            command = command,
-            isOnline = online,
-            scope = viewModelScope,
-            autoOfflineFallback = currentSettings.autoOfflineFallback,
-            selectedProvider = currentSettings.selectedProvider,
-            prebuiltPlan = prebuiltPlan,
-            onOutcome = if (speakOutcome) {
-                { status, detail ->
-                    val announcement = when (status) {
-                        AgentTaskStatus.AWAITING_CONFIRMATION -> detail
-                        AgentTaskStatus.COMPLETED -> detail
-                        AgentTaskStatus.CANCELLED -> detail
-                        else -> "Action failed: $detail"
+        viewModelScope.launch {
+            refreshFirebaseStatus()
+            val online = connectivityObserver.isOnlineNow()
+            val currentSettings = settings.value
+            val customKey = settingsStore.decryptedCustomApiKeyFlow.first()
+            val openAiConfig = OpenAiEndpointConfig(
+                baseUrl = currentSettings.customBaseUrl,
+                modelName = currentSettings.customModelName,
+                apiKey = customKey
+            )
+            agentEngine.enqueueOrRun(
+                command = command,
+                isOnline = online,
+                scope = viewModelScope,
+                autoOfflineFallback = currentSettings.autoOfflineFallback,
+                selectedProvider = currentSettings.selectedProvider,
+                openAiConfig = openAiConfig,
+                prebuiltPlan = prebuiltPlan,
+                onOutcome = if (speakOutcome) {
+                    { status, detail ->
+                        val announcement = when (status) {
+                            AgentTaskStatus.AWAITING_CONFIRMATION -> detail
+                            AgentTaskStatus.COMPLETED -> detail
+                            AgentTaskStatus.CANCELLED -> detail
+                            else -> "Action failed: $detail"
+                        }
+                        _lastVoiceReply.value = announcement
+                        voiceManager.speak(announcement)
                     }
-                    _lastVoiceReply.value = announcement
-                    voiceManager.speak(announcement)
-                }
-            } else null
-        )
+                } else null
+            )
+        }
     }
 
     fun emergencyStopAll() {
@@ -1074,12 +1131,19 @@ class HarshAppViewModel(
             refreshFirebaseStatus()
             val online = connectivityObserver.isOnlineNow()
             val currentSettings = settings.value
+            val customKey = settingsStore.decryptedCustomApiKeyFlow.first()
+            val openAiConfig = OpenAiEndpointConfig(
+                baseUrl = currentSettings.customBaseUrl,
+                modelName = currentSettings.customModelName,
+                apiKey = customKey
+            )
             _videoState.value = _videoState.value.copy(isParsingCommand = true, errorMessage = null)
             val res = aiEngine.parseVideoCommand(
                 command = command,
                 isOnline = online,
                 autoOfflineFallback = currentSettings.autoOfflineFallback,
-                selectedProvider = currentSettings.selectedProvider
+                selectedProvider = currentSettings.selectedProvider,
+                openAiConfig = openAiConfig
             )
             res.fold(
                 onSuccess = { plan ->
@@ -1214,11 +1278,18 @@ class HarshAppViewModel(
                 DocumentFormatType.WEDDING_CARD -> "Write an elegant Indian wedding invitation message (Hindi/Hinglish/English) with ceremony schedule and venue for: $prompt"
                 else -> "Draft polished, ready-to-export ${s.selectedFormat.label} content for: $prompt"
             }
+            val customKey = settingsStore.decryptedCustomApiKeyFlow.first()
+            val openAiConfig = OpenAiEndpointConfig(
+                baseUrl = currentSettings.customBaseUrl,
+                modelName = currentSettings.customModelName,
+                apiKey = customKey
+            )
             val res = aiEngine.generateQuickText(
                 prompt = instruction,
                 isOnline = online,
                 autoOfflineFallback = currentSettings.autoOfflineFallback,
-                selectedProvider = currentSettings.selectedProvider
+                selectedProvider = currentSettings.selectedProvider,
+                openAiConfig = openAiConfig
             )
             res.fold(
                 onSuccess = { text ->

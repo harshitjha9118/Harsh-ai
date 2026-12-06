@@ -120,6 +120,15 @@ class DeviceControlManager(
         }
         list.add(
             PermissionStatusItem(
+                permission = "FILE_PICKER_SAF",
+                title = "Files & Media Access (Zero-Permission Picker)",
+                description = "Android Photo Picker, Video Picker & Document SAF work independently without storage permission",
+                granted = true,
+                isSpecialSetting = true
+            )
+        )
+        list.add(
+            PermissionStatusItem(
                 permission = "ACCESSIBILITY_SERVICE",
                 title = "Accessibility Service",
                 description = "Owner-authorized screen understanding and global Android actions",
@@ -428,12 +437,35 @@ class DeviceControlManager(
         }
     }
 
-    fun openAccessibilitySettings() {
-        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    fun openAccessibilitySettings(): DeviceActionResult {
+        return try {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            DeviceActionResult(true, "Opened Android Accessibility Settings. Enable 'Harsh AI Device Assistant'.")
+        } catch (e: Exception) {
+            openAppDetailsSettings("Accessibility Settings unavailable directly (${e.localizedMessage}). Opened App Info instead.")
+        }
     }
 
-    fun openNotificationListenerSettings() {
-        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    fun openNotificationListenerSettings(): DeviceActionResult {
+        return try {
+            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            DeviceActionResult(true, "Opened Android Notification Access Settings. Enable 'Harsh AI Notification Bridge'.")
+        } catch (e: Exception) {
+            openAppDetailsSettings("Notification Access screen unavailable directly (${e.localizedMessage}). Opened App Info instead.")
+        }
+    }
+
+    fun openAppDetailsSettings(note: String = "Opened Harsh AI App Permissions."): DeviceActionResult {
+        return try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            DeviceActionResult(true, note)
+        } catch (e: Exception) {
+            DeviceActionResult(false, "Could not open Android Settings: ${e.localizedMessage}")
+        }
     }
 
     fun shareFile(file: File, mimeType: String, chooserTitle: String = "Share via Harsh AI"): Boolean {

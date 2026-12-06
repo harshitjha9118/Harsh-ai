@@ -68,6 +68,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.remote.AgentTaskStatus
 import com.example.device.ContactEntry
@@ -122,6 +124,10 @@ fun DeviceControlScreen(viewModel: HarshAppViewModel) {
         installedApps = withContext(Dispatchers.IO) {
             viewModel.deviceControl.getInstalledLauncherApps()
         }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshPermissions()
     }
 
     val grantedCount = permissions.count { it.granted }
@@ -286,9 +292,10 @@ fun DeviceControlScreen(viewModel: HarshAppViewModel) {
                                 OutlinedButton(
                                     onClick = {
                                         if (item.isSpecialSetting) {
-                                            when (item.permission) {
-                                                "ACCESSIBILITY_SERVICE" -> viewModel.deviceControl.openAccessibilitySettings()
-                                                "NOTIFICATION_LISTENER" -> viewModel.deviceControl.openNotificationListenerSettings()
+                                            actionFeedback = when (item.permission) {
+                                                "ACCESSIBILITY_SERVICE" -> viewModel.deviceControl.openAccessibilitySettings().message
+                                                "NOTIFICATION_LISTENER" -> viewModel.deviceControl.openNotificationListenerSettings().message
+                                                else -> viewModel.deviceControl.openAppDetailsSettings().message
                                             }
                                         } else {
                                             singlePermissionLauncher.launch(item.permission)

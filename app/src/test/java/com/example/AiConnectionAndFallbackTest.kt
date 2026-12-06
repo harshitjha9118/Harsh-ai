@@ -2,10 +2,14 @@ package com.example
 
 import com.example.ai.FirebaseNotConfiguredException
 import com.example.ai.HarshAiEngine
+import com.example.ai.OfflineAssistantEngine
 import com.example.ai.OfflineUnavailableException
+import com.example.ai.OpenAiEndpointConfig
 import com.example.core.FirebaseConfigStatus
 import com.example.data.local.AiProviderOption
 import com.example.data.local.HarshSettings
+import com.example.data.local.LocalMemoryEntity
+import com.example.ui.components.isFirebaseMissingMessage
 import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -40,6 +44,20 @@ class AiConnectionAndFallbackTest {
                 content.contains("mobilesdk_app_id")
             )
         }
+    }
+
+    @Test
+    fun firebaseSetupInstructions_includePackageCiSecretAndAlternatives() {
+        val instructions = FirebaseConfigStatus.buildSetupInstructions().joinToString("\n")
+        assertTrue(instructions.contains(FirebaseConfigStatus.EXPECTED_PACKAGE_NAME))
+        assertTrue(instructions.contains("GOOGLE_SERVICES_JSON_BASE64"))
+        assertTrue(instructions.contains("Offline Mode", ignoreCase = true))
+        assertTrue(instructions.contains("OpenAI-Compatible", ignoreCase = true))
+
+        assertTrue(isFirebaseMissingMessage("Firebase is not configured in this APK."))
+        assertTrue(isFirebaseMissingMessage("google-services.json missing for com.aistudio.harshai.vxkrmq"))
+        assertFalse(isFirebaseMissingMessage("Network timeout while calling Groq"))
+        assertFalse(isFirebaseMissingMessage(null))
     }
 
     @Test
@@ -92,10 +110,81 @@ class AiConnectionAndFallbackTest {
     }
 
     @Test
+    fun openAiCompatible_worksIndependentlyOfFirebaseAndValidatesKeys() = runTest {
+        assertEquals(
+            "https://api.openai.com/v1/chat/completions",
+            HarshAiEngine.resolveChatCompletionsUrl("https://api.openai.com/v1")
+        )
+        assertEquals(
+            "https://api.groq.com/openai/v1/chat/completions",
+            HarshAiEngine.resolveChatCompletionsUrl("https://api.groq.com/openai/v1/")
+        )
+        assertEquals(
+            "http://127.0.0.1:11434/v1/chat/completions",
+            HarshAiEngine.resolveChatCompletionsUrl("http://127.0.0.1:11434/v1/chat/completions")
+        )
+        assertTrue(HarshAiEngine.isLocalEndpoint("http://127.0.0.1:11434/v1"))
+        assertTrue(HarshAiEngine.isLocalEndpoint("http://localhost:11434/v1"))
+        assertTrue(HarshAiEngine.isLocalEndpoint("http://192.168.1.50:11434/v1"))
+        assertFalse(HarshAiEngine.isLocalEndpoint("https://api.openai.com/v1"))
+
+        val engine = HarshAiEngine(firebaseReadyProvider = { false })
+        val remoteMissingKey = OpenAiEndpointConfig(
+            baseUrl = "https://api.openai.com/v1",
+            modelName = "gpt-4o-mini",
+            apiKey = ""
+        )
+
+        // None of these should throw FirebaseNotConfiguredException when OPENAI_COMPATIBLE is active
+        try {
+            engine.streamChatResponse(
+                prompt = "Hello",
+                history = emptyList(),
+                memories = emptyList(),
+                settings = HarshSettings(
+                    selectedProvider = AiProviderOption.OPENAI_COMPATIBLE,
+                    customBaseUrl = remoteMissingKey.baseUrl,
+                    customModelName = remoteMissingKey.modelName
+                ),
+                isOnline = true,
+                customApiKey = ""
+            ).toList()
+            fail("Expected missing API key validation error for remote OpenAI endpoint")
+        } catch (e: Exception) {
+            assertFalse("OpenAI mode must not ask for Firebase", e is FirebaseNotConfiguredException)
+            assertTrue(e.message.orEmpty().contains("API key", ignoreCase = true))
+        }
+
+        val planRes = engine.planAutonomousWorkflow(
+            command = "Make study notes",
+            isOnline = true,
+            autoOfflineFallback = false,
+            selectedProvider = AiProviderOption.OPENAI_COMPATIBLE,
+            openAiConfig = remoteMissingKey
+        )
+        assertTrue(planRes.isFailure)
+        assertFalse(planRes.exceptionOrNull() is FirebaseNotConfiguredException)
+        assertTrue(planRes.exceptionOrNull()?.message.orEmpty().contains("API key", ignoreCase = true))
+
+        val quickRes = engine.generateQuickText(
+            prompt = "Summarize Kotlin",
+            isOnline = true,
+            autoOfflineFallback = false,
+            selectedProvider = AiProviderOption.OPENAI_COMPATIBLE,
+            openAiConfig = remoteMissingKey
+        )
+        assertTrue(quickRes.isFailure)
+        assertFalse(quickRes.exceptionOrNull() is FirebaseNotConfiguredException)
+
+        val testRes = engine.testOpenAiConnection(remoteMissingKey)
+        assertTrue(testRes.isFailure)
+        assertTrue(testRes.exceptionOrNull()?.message.orEmpty().contains("API key", ignoreCase = true))
+    }
+
+    @Test
     fun offlineMode_onlyActivatesWhenSelectedOrOfflineWithAutoFallbackEnabled() = runTest {
         val engine = HarshAiEngine(firebaseReadyProvider = { false })
 
-        // Case 1: Explicitly selected OFFLINE_LOCAL while online -> uses offline engine and marks isOffline=true
         val explicitOffline = engine.streamChatResponse(
             prompt = "25 * 4",
             history = emptyList(),
@@ -109,7 +198,6 @@ class AiConnectionAndFallbackTest {
         assertTrue(explicitOffline.first().providerName.contains("Offline", ignoreCase = true))
         assertTrue(explicitOffline.first().text.contains("100"))
 
-        // Case 2: Device offline + autoOfflineFallback = true -> activates offline fallback & NEVER labels as Gemini
         val autoFallback = engine.streamChatResponse(
             prompt = "12 + 30",
             history = emptyList(),
@@ -126,7 +214,6 @@ class AiConnectionAndFallbackTest {
         assertFalse(autoFallback.first().providerName.contains("Gemini", ignoreCase = true))
         assertTrue(autoFallback.first().text.contains("42"))
 
-        // Case 3: Device offline + autoOfflineFallback = false -> throws OfflineUnavailableException
         try {
             engine.streamChatResponse(
                 prompt = "Hello",
@@ -143,6 +230,44 @@ class AiConnectionAndFallbackTest {
         } catch (e: OfflineUnavailableException) {
             assertTrue(e.message.orEmpty().contains("Auto Offline Fallback"))
         }
+    }
+
+    @Test
+    fun offlineAssistant_executesBasicLocalCommands() {
+        val offline = OfflineAssistantEngine()
+        val memories = listOf(
+            LocalMemoryEntity(
+                id = "mem-1",
+                title = "Name",
+                content = "Harsh",
+                category = "Profile"
+            )
+        )
+
+        val greeting = offline.respond("Namaste Harsh AI", memories, "Hinglish")
+        assertTrue(greeting.contains("Offline", ignoreCase = true))
+
+        val percent = offline.respond("18% of 2500", emptyList(), "English")
+        assertTrue("Expected 450 in: $percent", percent.contains("450"))
+
+        val gst = offline.respond("18% gst on 1000", emptyList(), "English")
+        assertTrue("Expected 180 in: $gst", gst.contains("180"))
+        assertTrue("Expected 1180 in: $gst", gst.contains("1180"))
+
+        val kmToMi = offline.respond("10 km to miles", emptyList(), "English")
+        assertTrue("Expected 6.21 in: $kmToMi", kmToMi.contains("6.21"))
+
+        val cToF = offline.respond("100 c to f", emptyList(), "English")
+        assertTrue("Expected 212 in: $cToF", cToF.contains("212"))
+
+        val wc = offline.respond("word count: Harsh AI works offline cleanly", emptyList(), "English")
+        assertTrue("Expected 5 words in: $wc", wc.contains("5"))
+
+        val translated = offline.respond("translate thank you in hindi", emptyList(), "English")
+        assertTrue("Expected Dhanyavaad in: $translated", translated.contains("Dhanyavaad"))
+
+        val recalled = offline.respond("What is my name?", memories, "English")
+        assertTrue("Expected Harsh in: $recalled", recalled.contains("Harsh"))
     }
 
     @Test

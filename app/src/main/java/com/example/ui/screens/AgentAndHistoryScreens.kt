@@ -57,7 +57,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.agent.StepExecutionState
 import com.example.data.remote.AgentTaskStatus
 import com.example.ui.HarshAppViewModel
+import com.example.ui.components.FirebaseSetupGuideCard
 import com.example.ui.components.HarshGlassCard
+import com.example.ui.components.isFirebaseMissingMessage
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +71,8 @@ fun AutonomousAgentScreen(
     onOpenTaskHistory: () -> Unit
 ) {
     val agentState by viewModel.agentState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val firebaseStatus by viewModel.firebaseStatus.collectAsStateWithLifecycle()
     var commandInput by remember { mutableStateOf("") }
 
     LaunchedEffect(agentState.studioNavigationTarget) {
@@ -117,6 +121,17 @@ fun AutonomousAgentScreen(
                 ) {
                     Text("History")
                 }
+            }
+        }
+
+        if (viewModel.shouldShowFirebaseSetupGuide(settings, firebaseStatus) || isFirebaseMissingMessage(agentState.errorMessage)) {
+            item {
+                FirebaseSetupGuideCard(
+                    packageName = firebaseStatus.packageName,
+                    onUseOfflineMode = { viewModel.switchToOfflineMode() },
+                    onOpenSettings = { viewModel.navigateToSettings() },
+                    compact = true
+                )
             }
         }
 
@@ -267,7 +282,7 @@ fun AutonomousAgentScreen(
                             }
                         }
 
-                        if (agentState.errorMessage != null) {
+                        if (agentState.errorMessage != null && !isFirebaseMissingMessage(agentState.errorMessage)) {
                             Text(
                                 text = agentState.errorMessage!!,
                                 style = MaterialTheme.typography.bodySmall,

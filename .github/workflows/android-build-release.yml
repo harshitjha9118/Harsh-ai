@@ -47,23 +47,54 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Ensure Debug Keystore and Optional Firebase Config
+      - name: Ensure Debug Keystore and Firebase Config
+        id: firebase_setup
         shell: bash
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
+          set -euo pipefail
           gradle --version
-          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ] && [ ! -f app/google-services.json ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
+
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n\t ' | base64 -d > app/google-services.json
             echo "Decoded app/google-services.json from GitHub Secret GOOGLE_SERVICES_JSON_BASE64."
           fi
-          if [ -f app/google-services.json ]; then
-            echo "Firebase config detected at app/google-services.json."
+
+          if [ -s app/google-services.json ]; then
+            python3 - <<'PY'
+          import json, sys
+          expected_pkg = "com.aistudio.harshai.vxkrmq"
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as exc:
+              print(f"ERROR: app/google-services.json is not valid JSON ({exc}). Check GOOGLE_SERVICES_JSON_BASE64 secret.", file=sys.stderr)
+              sys.exit(1)
+
+          project_id = data.get("project_info", {}).get("project_id", "")
+          clients = data.get("client", [])
+          packages = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              for c in clients
+          ]
+          if not project_id or project_id == "remixed-project-id":
+              print("ERROR: app/google-services.json is missing a valid project_id.", file=sys.stderr)
+              sys.exit(1)
+          if expected_pkg not in packages:
+              print(f"ERROR: app/google-services.json does not contain Android package {expected_pkg}.", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified Firebase config for Android package {expected_pkg}.")
+          PY
+            echo "firebase_bundled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "WARNING: app/google-services.json is missing. APK will build, but Gemini online AI requires adding GOOGLE_SERVICES_JSON_BASE64 secret or app/google-services.json."
+            rm -f app/google-services.json
+            echo "firebase_bundled=false" >> "$GITHUB_OUTPUT"
+            echo "NOTICE: app/google-services.json not present. APK will build in Firebase-optional mode (On-Device Offline Mode & OpenAI-Compatible API work out of the box). Add GitHub Secret GOOGLE_SERVICES_JSON_BASE64 to enable Firebase Gemini in CI builds."
           fi
+
           if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '\r\n\t ' < debug.keystore.base64 | base64 -d > debug.keystore
           fi
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
@@ -122,7 +153,9 @@ jobs:
           tag_name: ${{ steps.verify_apk.outputs.release_tag }}
           name: Harsh AI Android ${{ steps.verify_apk.outputs.release_tag }}
           body: |
-            Automated Android APK build for **Harsh AI**.
+            Automated Android APK build for **Harsh AI** (`com.aistudio.harshai.vxkrmq`).
             - APK File: `app-debug.apk`
             - SHA-256: `${{ steps.verify_apk.outputs.apk_sha256 }}`
+            - Firebase Config Bundled: `${{ steps.firebase_setup.outputs.firebase_bundled }}`
+            - Offline Mode & OpenAI-Compatible API: Always enabled in Settings
           files: app/build/outputs/apk/debug/app-debug.apk
