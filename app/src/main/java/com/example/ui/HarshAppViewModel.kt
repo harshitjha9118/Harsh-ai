@@ -45,6 +45,8 @@ import com.example.studio.PhotoFilterPreset
 import com.example.studio.PhotoStudioEngine
 import com.example.studio.VideoEditConfig
 import com.example.studio.VideoStudioEngine
+import com.example.studio.SeedanceRequest
+import com.example.studio.SeedanceVideoService
 import com.example.voice.VoiceAssistantForegroundService
 import com.example.voice.VoiceAssistantManager
 import com.example.voice.VoiceUiSnapshot
@@ -108,7 +110,12 @@ data class VideoStudioUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val lastExportedVideo: File? = null,
-    val lastExtractedAudio: File? = null
+    val lastExtractedAudio: File? = null,
+    val isGeneratingSeedance: Boolean = false,
+    val seedanceStatus: String? = null,
+    val seedanceError: String? = null,
+    val lastSeedanceVideo: File? = null,
+    val lastSeedanceTaskId: String? = null
 )
 
 data class DocumentStudioUiState(
@@ -1180,6 +1187,68 @@ class HarshAppViewModel(
                         _lastVoiceReply.value = errMsg
                         voiceManager.speak(errMsg)
                     }
+                }
+            )
+        }
+    }
+
+    fun saveSeedanceApiKey(apiKey: String, onSaved: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            onSaved(settingsStore.saveSeedanceApiKey(apiKey))
+        }
+    }
+
+    fun generateSeedanceVideo(prompt: String, durationSeconds: Int, ratio: String, generateAudio: Boolean) {
+        if (prompt.isBlank() || _videoState.value.isGeneratingSeedance) return
+        viewModelScope.launch {
+            _videoState.value = _videoState.value.copy(
+                isGeneratingSeedance = true,
+                seedanceStatus = "Preparing Seedance…",
+                seedanceError = null,
+                lastSeedanceVideo = null
+            )
+            val apiKey = settingsStore.decryptedSeedanceApiKeyFlow.first()
+            if (apiKey.isBlank()) {
+                _videoState.value = _videoState.value.copy(
+                    isGeneratingSeedance = false,
+                    seedanceStatus = null,
+                    seedanceError = "BytePlus API key add karo, phir video generate hoga."
+                )
+                return@launch
+            }
+            val service = com.example.studio.SeedanceVideoService(appContext.filesDir)
+            val result = service.generate(
+                apiKey,
+                SeedanceRequest(prompt, durationSeconds, ratio, generateAudio)
+            ) { message ->
+                _videoState.value = _videoState.value.copy(seedanceStatus = message)
+            }
+            result.fold(
+                onSuccess = { output ->
+                    runCatching {
+                        database.studioArtifactDao().insertArtifact(
+                            LocalStudioArtifactEntity(
+                                title = output.videoFile.name,
+                                studioType = "VIDEO",
+                                mimeType = "video/mp4",
+                                filePath = output.videoFile.absolutePath
+                            )
+                        )
+                    }
+                    _videoState.value = _videoState.value.copy(
+                        isGeneratingSeedance = false,
+                        seedanceStatus = "Video ready. Task: ${output.taskId}",
+                        lastSeedanceVideo = output.videoFile,
+                        lastSeedanceTaskId = output.taskId,
+                        seedanceError = null
+                    )
+                },
+                onFailure = { error ->
+                    _videoState.value = _videoState.value.copy(
+                        isGeneratingSeedance = false,
+                        seedanceError = error.localizedMessage ?: "Seedance generation failed.",
+                        seedanceStatus = null
+                    )
                 }
             )
         }
