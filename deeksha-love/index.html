@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#fff0f5">
+<title>Deeksha, I Love You ❤️</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600;1,700&display=swap');
+:root{--rose:#e84d83;--deep:#9f2858;--ink:#542b40;--paper:#fff8fb}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:'DM Sans',sans-serif;color:var(--ink);background:radial-gradient(circle at 15% 15%,#ffe0eb 0,transparent 32%),radial-gradient(circle at 85% 70%,#f9d8e7 0,transparent 35%),linear-gradient(135deg,#fff8fb,#fff0f5);min-height:100vh;overflow-x:hidden}
+.floaters{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:0}.floater{position:absolute;bottom:-50px;color:#ed8caf;opacity:.35;animation:rise linear infinite}@keyframes rise{to{transform:translateY(-115vh) rotate(35deg);opacity:0}}
+main{position:relative;z-index:1;max-width:900px;margin:auto;padding:28px 18px 60px}.top{text-align:center;padding:34px 0 16px}.eyebrow{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border:1px solid #f4bfd1;border-radius:999px;background:#ffffffa8;color:#b33b69;font-size:12px;letter-spacing:2px;text-transform:uppercase}.hero{min-height:78vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}.heart{font-size:58px;filter:drop-shadow(0 9px 16px #e84d8340);animation:pulse 1.6s ease-in-out infinite}@keyframes pulse{50%{transform:scale(1.13)}}h1{font:700 clamp(48px,10vw,88px)/1.05 'Playfair Display',serif;margin:18px 0 12px;color:var(--deep);letter-spacing:-2px}h1 em{font-weight:600;color:var(--rose)}.sub{max-width:580px;font-size:clamp(16px,3vw,19px);line-height:1.8;color:#80536a;margin:0 auto 26px}.btn{border:0;border-radius:999px;padding:14px 24px;background:linear-gradient(135deg,#f06b9b,#c83c73);color:white;font:700 15px 'DM Sans';box-shadow:0 12px 25px #c83c7333;cursor:pointer;transition:.2s}.btn:hover{transform:translateY(-3px);box-shadow:0 16px 30px #c83c7344}.hint{font-size:12px;color:#a77b8e;margin-top:14px}.panel{margin:20px auto;padding:clamp(24px,5vw,42px);max-width:700px;border:1px solid #f3ccda;border-radius:28px;background:#ffffffb8;box-shadow:0 20px 60px #a6386210;backdrop-filter:blur(8px);text-align:center}.panel h2{font:600 30px 'Playfair Display',serif;color:var(--deep);margin:0 0 14px}.panel p{line-height:1.9;color:#80536a;margin:0}.letter{font:italic 20px/1.8 'Playfair Display',serif;color:#9f2858}.surprise{display:none;margin-top:20px;padding:20px;border-radius:18px;background:#fff0f5;border:1px dashed #eaa1bb;font:italic 20px/1.7 'Playfair Display',serif;color:#9f2858}.surprise.show{display:block;animation:pop .45s ease}@keyframes pop{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}.promise{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:20px}.promise div{padding:18px 10px;border-radius:18px;background:#fff4f8;border:1px solid #f7d9e4}.promise b{display:block;font-size:23px;margin-bottom:7px}.promise span{font-size:13px;color:#8e6075}footer{text-align:center;padding:36px 10px 10px;color:#a77b8e;font-size:13px}footer strong{color:#c83c73}@media(max-width:560px){.promise{grid-template-columns:1fr}.hero{min-height:72vh}main{padding-inline:14px}}
+</style>
+</head>
+<body>
+<div class="floaters" id="floaters" aria-hidden="true"></div>
+<main>
+<section class="hero">
+<div class="eyebrow">a little something for you <span>♡</span></div>
+<div class="heart">❤️</div>
+<h1>Deeksha,<br><em>I Love You</em></h1>
+<p class="sub">Some people make ordinary days feel special just by being in them. You are that someone. This little corner of the internet is made just for you. 💗</p>
+<button class="btn" id="openLetter">Open your little surprise ✨</button>
+<div class="hint">made with love, just for Deeksha</div>
+</section>
+<section class="panel">
+<h2>A note from my heart</h2>
+<p class="letter">“Dear Deeksha,<br>Words may never be enough to explain how special you are. Your smile can brighten a day, and the thought of you brings a little extra happiness. I just wanted you to know: you are appreciated, you are special, and you are loved.”</p>
+<div class="surprise" id="surprise">Deeksha ❤️<br>You're my favourite thought, my sweetest smile, and a beautiful reason to be happy. I love you! 💞</div>
+</section>
+<section class="panel">
+<h2>Three little things</h2>
+<div class="promise">
+<div><b>🌷</b><span>You make moments beautiful</span></div>
+<div><b>✨</b><span>You make smiles brighter</span></div>
+<div><b>💖</b><span>You are one of a kind</span></div>
+</div>
+</section>
+<footer>Made with <strong>♥</strong> for Deeksha · always a little more love</footer>
+</main>
+<script>
+const box=document.getElementById('floaters');
+for(let i=0;i<22;i++){const e=document.createElement('span');e.className='floater';e.textContent=['♥','♡','✦'][i%3];e.style.left=(Math.random()*100)+'%';e.style.animationDuration=(9+Math.random()*12)+'s';e.style.animationDelay=(-Math.random()*18)+'s';e.style.fontSize=(14+Math.random()*22)+'px';box.appendChild(e)}
+document.getElementById('openLetter').addEventListener('click',()=>{const s=document.getElementById('surprise');s.classList.add('show');s.scrollIntoView({behavior:'smooth',block:'center'});});
+</script>
+</body>
+</html>
