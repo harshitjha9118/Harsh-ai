@@ -152,7 +152,7 @@ class HarshAiEngine(
                                 values = listOf(
                                     "WEB_SEARCH",
                                     "AI_GENERATE",
-                                    "CREATE_PDF",
+                                    "CREATE_WEBSITE",\n                                    "CREATE_PDF",
                                     "CREATE_WEDDING_INVITE",
                                     "CREATE_INVOICE",
                                     "CREATE_WORD_DOC",
@@ -736,7 +736,7 @@ $enrichedPrompt"""
                 validateOpenAiConfig(openAiConfig)
                 val prompt = """Return ONLY valid JSON (no markdown fences) matching:
 {"intentSummary":"...","missingInputQuestion":"","steps":[{"title":"...","tool":"TOOL_NAME","input":"...","requiresConfirmation":false}]}
-Supported tools: WEB_SEARCH, AI_GENERATE, CREATE_PDF, CREATE_WEDDING_INVITE, CREATE_INVOICE, CREATE_WORD_DOC, CREATE_EXCEL_SHEET, CREATE_PPT_DECK, CREATE_POSTER, CREATE_LOGO, CREATE_THUMBNAIL, OPEN_APP, SET_ALARM, SET_TIMER, SET_REMINDER, VOLUME_CONTROL, MEDIA_CONTROL, OPEN_WIFI_SETTINGS, OPEN_BLUETOOTH_SETTINGS, COMPOSE_SMS, MAKE_CALL, SAVE_MEMORY, READ_NOTIFICATIONS, OPEN_PHOTO_STUDIO, OPEN_VIDEO_STUDIO, OPEN_DOCUMENT_STUDIO, SHARE_LAST_FILE.
+Supported tools: WEB_SEARCH, AI_GENERATE, CREATE_WEBSITE, CREATE_PDF, CREATE_WEDDING_INVITE, CREATE_INVOICE, CREATE_WORD_DOC, CREATE_EXCEL_SHEET, CREATE_PPT_DECK, CREATE_POSTER, CREATE_LOGO, CREATE_THUMBNAIL, OPEN_APP, SET_ALARM, SET_TIMER, SET_REMINDER, VOLUME_CONTROL, MEDIA_CONTROL, OPEN_WIFI_SETTINGS, OPEN_BLUETOOTH_SETTINGS, COMPOSE_SMS, MAKE_CALL, SAVE_MEMORY, READ_NOTIFICATIONS, OPEN_PHOTO_STUDIO, OPEN_VIDEO_STUDIO, OPEN_DOCUMENT_STUDIO, SHARE_LAST_FILE.
 User command: "$command""""
                 val raw = withTimeout(FALLBACK_TIMEOUT_MS) {
                     executeOpenAiUnary(openAiConfig, PLANNER_SYSTEM_PROMPT, prompt, maxTokens = 1400)
@@ -826,6 +826,13 @@ User command: "$command""""
 
         if (lower.contains("wedding") || lower.contains("shaadi") || lower.contains("vivah") || lower.contains("शादी") || lower.contains("विवाह")) {
             steps.add(PlannedAgentStep("Generate Wedding Invitation PDF", "CREATE_WEDDING_INVITE", command, false))
+        }
+        if (
+            lower.contains("website") || lower.contains("web site") ||
+            lower.contains("landing page") || lower.contains("portfolio site") ||
+            lower.contains("वेबसाइट") || lower.contains("साइट बना")
+        ) {
+            steps.add(PlannedAgentStep("Build Website HTML", "CREATE_WEBSITE", command, false))
         }
         if (lower.contains("invoice") || lower.contains("bill") || lower.contains("receipt") || lower.contains("बिल") || lower.contains("इनवॉइस")) {
             steps.add(PlannedAgentStep("Generate Invoice / Receipt PDF", "CREATE_INVOICE", command, false))
