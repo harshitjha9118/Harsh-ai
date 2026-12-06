@@ -69,6 +69,12 @@ fun VideoStudioScreen(viewModel: HarshAppViewModel) {
     val state by viewModel.videoState.collectAsStateWithLifecycle()
 
     var nlCommand by remember { mutableStateOf("") }
+    var seedancePrompt by remember { mutableStateOf("") }
+    var seedanceApiKey by remember { mutableStateOf("") }
+    var seedanceDuration by remember { mutableStateOf(5) }
+    var seedanceRatio by remember { mutableStateOf("16:9") }
+    var seedanceAudio by remember { mutableStateOf(true) }
+    var seedanceKeyMessage by remember { mutableStateOf("") }
 
     LaunchedEffect(state.pendingNlCommand) {
         if (state.pendingNlCommand.isNotBlank()) {
@@ -136,6 +142,114 @@ fun VideoStudioScreen(viewModel: HarshAppViewModel) {
                     Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Pick Clips")
+                }
+            }
+        }
+
+        item {
+            HarshGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Seedance 2.5 AI Video Generator", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        "BytePlus ModelArk • Text-to-video • MP4",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    OutlinedTextField(
+                        value = seedanceApiKey,
+                        onValueChange = { seedanceApiKey = it },
+                        label = { Text("BytePlus ModelArk API key") },
+                        placeholder = { Text("Paste your API key") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.saveSeedanceApiKey(seedanceApiKey) { saved ->
+                                    seedanceKeyMessage = if (saved) "API key securely saved on this device." else "Could not encrypt/save API key."
+                                    if (saved) seedanceApiKey = ""
+                                }
+                            },
+                            enabled = seedanceApiKey.isNotBlank()
+                        ) { Text("Save API Key") }
+                        if (seedanceKeyMessage.isNotBlank()) {
+                            Text(seedanceKeyMessage, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = seedancePrompt,
+                        onValueChange = { seedancePrompt = it },
+                        label = { Text("Describe your video") },
+                        placeholder = { Text("A cinematic drone shot over a misty Himalayan valley at sunrise…") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Aspect ratio", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("16:9", "9:16", "1:1").forEach { ratio ->
+                            FilterChip(
+                                selected = seedanceRatio == ratio,
+                                onClick = { seedanceRatio = ratio },
+                                label = { Text(ratio) }
+                            )
+                        }
+                    }
+                    Text("Duration", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(5, 10, 15, 20, 30).forEach { seconds ->
+                            FilterChip(
+                                selected = seedanceDuration == seconds,
+                                onClick = { seedanceDuration = seconds },
+                                label = { Text("${seconds}s") }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Generate synchronized audio")
+                        Switch(checked = seedanceAudio, onCheckedChange = { seedanceAudio = it })
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.generateSeedanceVideo(seedancePrompt, seedanceDuration, seedanceRatio, seedanceAudio)
+                        },
+                        enabled = seedancePrompt.isNotBlank() && !state.isGeneratingSeedance,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (state.isGeneratingSeedance) "Generating…" else "Generate with Seedance")
+                    }
+                    if (state.isGeneratingSeedance) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    state.seedanceStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    state.seedanceError?.let {
+                        Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(10.dp)) {
+                            Text(it, modifier = Modifier.padding(10.dp), color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                    }
+                    state.lastSeedanceVideo?.let { file ->
+                        Text("Saved: ${file.name}", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(
+                            onClick = { viewModel.deviceControl.shareFile(file, "video/mp4") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Share generated MP4")
+                        }
+                    }
+                    Text(
+                        "Note: Seedance API usage may be charged by BytePlus. The API key is encrypted in Android app storage; for production multi-user use, move API calls behind a secure backend.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
             }
         }
