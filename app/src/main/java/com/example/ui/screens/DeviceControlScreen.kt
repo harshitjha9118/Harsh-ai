@@ -71,6 +71,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.remote.AgentTaskStatus
 import com.example.device.ContactEntry
+import com.example.device.HarshAccessibilityService
+import com.example.device.HarshNotificationListenerService
 import com.example.device.InstalledAppInfo
 import com.example.ui.HarshAppViewModel
 import com.example.ui.components.HarshGlassCard
@@ -91,6 +93,10 @@ fun DeviceControlScreen(viewModel: HarshAppViewModel) {
     val deviceLogs by viewModel.deviceLogs.collectAsStateWithLifecycle()
     val agentState by viewModel.agentState.collectAsStateWithLifecycle()
 
+    val accessibilityConnected by HarshAccessibilityService.isConnected.collectAsStateWithLifecycle()
+    val screenSummary by HarshAccessibilityService.screenSummary.collectAsStateWithLifecycle()
+    val notifConnected by HarshNotificationListenerService.isConnected.collectAsStateWithLifecycle()
+    val capturedNotifs by HarshNotificationListenerService.notifications.collectAsStateWithLifecycle()
     val voiceSvcRunning by VoiceAssistantForegroundService.isRunning.collectAsStateWithLifecycle()
 
     var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
@@ -306,25 +312,56 @@ fun DeviceControlScreen(viewModel: HarshAppViewModel) {
             }
         }
 
-        // Active Services & Play-Safe Mode
+        // Active Services & Owner Accessibility Controls
         item {
             HarshGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                        Icon(Icons.Default.AccessibilityNew, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Active Services & Play-Safe Controls", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Active Services & Screen Context", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Text(
-                        "Voice Foreground Service: ${if (voiceSvcRunning) "Running" else "Idle"} • Calls/SMS: Zero-Permission Safe Intents",
+                        "Accessibility: ${if (accessibilityConnected) "Connected" else "Off"} • Notifications: ${if (notifConnected) "Connected" else "Off"} • Voice Bar: ${if (voiceSvcRunning) "Running" else "Idle"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Harsh AI uses Play-Protect-safe Android Intents for Dialer, SMS composer, Photo Picker, Alarms, Timers, and Settings without restricted background interception permissions.",
+                        text = screenSummary,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val globalActions = listOf("HOME", "BACK", "RECENTS", "NOTIFICATIONS", "SCREENSHOT")
+                        items(globalActions) { act ->
+                            AssistChip(
+                                onClick = {
+                                    val ok = HarshAccessibilityService.performOwnerGlobalAction(act)
+                                    actionFeedback = if (ok) "Performed $act" else "Enable Harsh AI Accessibility Service first."
+                                },
+                                label = { Text(act) }
+                            )
+                        }
+                    }
+                    if (capturedNotifs.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.secondary)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Recent Notifications (${capturedNotifs.size})", style = MaterialTheme.typography.labelLarge)
+                        }
+                        capturedNotifs.take(3).forEach { n ->
+                            Text(
+                                "• ${n.title}: ${n.text}",
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
         }

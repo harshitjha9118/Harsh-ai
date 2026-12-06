@@ -50,7 +50,8 @@ class VoiceAssistantManager(
     }
 
     private fun initTts() {
-        textToSpeech = TextToSpeech(context.applicationContext) { status ->
+        try {
+            textToSpeech = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 ttsReady = true
                 applyTtsConfig(currentLocaleTag, currentSpeechRate)
@@ -82,6 +83,9 @@ class VoiceAssistantManager(
                     }
                 })
             }
+        }
+        } catch (_: Exception) {
+            ttsReady = false
         }
     }
 

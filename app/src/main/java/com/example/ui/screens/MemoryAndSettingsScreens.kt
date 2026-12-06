@@ -58,6 +58,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.onGoogleSignInClicked
 import com.example.core.signOutUser
 import com.example.data.local.AiProviderOption
 import com.example.data.local.LocalMemoryEntity
@@ -65,6 +66,7 @@ import com.example.data.remote.MemoryCategory
 import com.example.ui.HarshAppViewModel
 import com.example.ui.components.HarshGlassCard
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
@@ -375,7 +377,12 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
     val credentialManager = remember { CredentialManager.create(context) }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
-    val currentUser = Firebase.auth.currentUser
+    val firebaseReady = remember(context) {
+        runCatching { FirebaseApp.getApps(context.applicationContext).isNotEmpty() }.getOrDefault(false)
+    }
+    val currentUser = remember(firebaseReady, viewModel.currentUserId) {
+        if (firebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+    }
 
     var customBaseUrl by remember(settings.customBaseUrl) { mutableStateOf(settings.customBaseUrl) }
     var customModelName by remember(settings.customModelName) { mutableStateOf(settings.customModelName) }
@@ -550,7 +557,7 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
             }
         }
 
-        // Google Account & Sign Out
+        // Optional Cloud Sync / Account Status
         item {
             HarshGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -559,30 +566,49 @@ fun SettingsScreen(viewModel: HarshAppViewModel) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                currentUser?.displayName ?: "Signed-In Owner",
+                                currentUser?.displayName ?: "Direct Local Mode (No Login Required)",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                currentUser?.email ?: viewModel.currentUserId,
+                                currentUser?.email ?: "All chats, memories & studios are stored locally on your device.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
-                    OutlinedButton(
-                        onClick = {
-                            signOutUser(credentialManager = credentialManager, scope = scope)
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_sign_out_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Sign Out")
+                    if (currentUser != null) {
+                        OutlinedButton(
+                            onClick = {
+                                signOutUser(credentialManager = credentialManager, scope = scope)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_sign_out_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Disconnect Cloud Sync")
+                        }
+                    } else if (firebaseReady) {
+                        OutlinedButton(
+                            onClick = {
+                                onGoogleSignInClicked(
+                                    context = context,
+                                    credentialManager = credentialManager,
+                                    onAuthSuccess = { savedBanner = "Cloud Sync enabled with Google." },
+                                    onAuthError = { err -> savedBanner = err },
+                                    scope = scope
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_optional_cloud_sync_button")
+                        ) {
+                            Text("Optional: Enable Cloud Sync with Google")
+                        }
                     }
                 }
             }

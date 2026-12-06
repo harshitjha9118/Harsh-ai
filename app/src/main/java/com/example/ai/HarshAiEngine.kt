@@ -7,6 +7,7 @@ import com.example.data.local.HarshSettings
 import com.example.data.local.LocalMemoryEntity
 import com.example.data.local.LocalMessageEntity
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -352,6 +353,12 @@ $enrichedPrompt"""
         }
 
         // 4. Gemini via Firebase AI Logic (with ThinkingConfig & split-timeout failover)
+        val firebaseReady = runCatching { FirebaseApp.getInstance() != null }.getOrDefault(false)
+        if (!firebaseReady) {
+            val localFallback = offlineEngine.respond(prompt, memories, settings.preferredLanguage)
+            emit("$localFallback\n\n(Tip: To use Gemini cloud AI in a standalone GitHub APK, include `app/google-services.json`, or configure an OpenAI-compatible API key in Settings.)")
+            return@flow
+        }
         val primaryModelName = settings.selectedProvider.modelId
         val primaryLevel = when (settings.selectedProvider) {
             AiProviderOption.GEMINI_FLASH_LITE -> ThinkingLevel.MINIMAL

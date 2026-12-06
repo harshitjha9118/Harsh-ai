@@ -207,8 +207,10 @@ class HarshAppViewModel(
 
     init {
         refreshPermissions()
-        observeCloudMemoriesSync()
-        observeCloudTasksSync()
+        if (currentUserId != "local_owner") {
+            observeCloudMemoriesSync()
+            observeCloudTasksSync()
+        }
         viewModelScope.launch {
             settings.collect { s ->
                 voiceManager.applyTtsConfig(s.voiceLocaleTag, s.voiceSpeechRate)
@@ -1047,10 +1049,7 @@ class HarshAppViewModel(
             viewModelFactory {
                 initializer {
                     val ctx = appContext.applicationContext
-                    val dbResId = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
-                    val dbId = if (dbResId != 0) ctx.getString(dbResId) else "ai-studio-android-harshai-1ebe8846-b2e8-48b7-8ef3-d5bdf79e6fde"
-                    val firestore = FirebaseFirestore.getInstance(dbId)
-                    val firestoreRepo = FirestoreRepository(firestore)
+                    val firestoreRepo = FirestoreRepository(ctx)
                     val roomDb = HarshDatabase.getInstance(ctx)
                     val settingsStore = SettingsDataStore(ctx)
                     val connectivity = ConnectivityObserver(ctx)

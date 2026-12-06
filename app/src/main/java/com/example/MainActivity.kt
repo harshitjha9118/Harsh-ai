@@ -63,7 +63,6 @@ import androidx.navigation.compose.rememberNavController
 import com.example.core.authStateFlow
 import com.example.core.configureAppCheck
 import com.example.ui.HarshAppViewModel
-import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.AutonomousAgentScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DeviceControlScreen
@@ -76,7 +75,9 @@ import com.example.ui.screens.VideoStudioScreen
 import com.example.ui.screens.VoiceScreen
 import com.example.ui.theme.HarshAiTheme
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.flow.flowOf
 
 // Navigation Compose route IDs for all 10 Harsh AI screens
 object HarshRoutes {
@@ -108,31 +109,38 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // CRITICAL: App Check MUST be configured before any Firebase AI Logic / Auth / ViewModel call
+        // Configure App Check safely before any Firebase call (gracefully no-ops if google-services.json is absent)
         configureAppCheck(this, intent)
         extractShareIntent(intent)
 
-        setContent {
-            val currentUser by Firebase.auth.authStateFlow()
-                .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+        val isFirebaseReady = runCatching { FirebaseApp.getApps(applicationContext).isNotEmpty() }
+            .getOrDefault(false)
 
-            val user = currentUser
-            if (user == null) {
-                HarshAiTheme(darkTheme = true) {
-                    AuthScreen(onAuthSuccess = { })
+        setContent {
+            val authFlow = remember(isFirebaseReady) {
+                if (isFirebaseReady) {
+                    runCatching { Firebase.auth.authStateFlow() }.getOrElse { flowOf(null) }
+                } else {
+                    flowOf(null)
                 }
-            } else {
-                key(user.uid) {
-                    HarshAiAuthenticatedApp(
-                        userId = user.uid,
-                        sharedText = sharedTextState.value,
-                        sharedImageUri = sharedImageUriState.value,
-                        onConsumeShare = {
-                            sharedTextState.value = null
-                            sharedImageUriState.value = null
-                        }
-                    )
-                }
+            }
+            val initialUser = remember(isFirebaseReady) {
+                if (isFirebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+            }
+            val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = initialUser)
+
+            // Direct app launch with zero login wall — optional Google Sign-In for cloud sync lives in Settings
+            val activeSessionKey = currentUser?.uid ?: "local_owner"
+            key(activeSessionKey) {
+                HarshAiAppShell(
+                    userId = activeSessionKey,
+                    sharedText = sharedTextState.value,
+                    sharedImageUri = sharedImageUriState.value,
+                    onConsumeShare = {
+                        sharedTextState.value = null
+                        sharedImageUriState.value = null
+                    }
+                )
             }
         }
     }
@@ -143,23 +151,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val type = intent.type ?: return
-        if (type.startsWith("text/")) {
-            sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
-        } else if (type.startsWith("image/")) {
-            sharedImageUriState.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        try {
+            if (intent?.action != Intent.ACTION_SEND) return
+            val type = intent.type ?: return
+            if (type.startsWith("text/")) {
+                sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
+            } else if (type.startsWith("image/")) {
+                sharedImageUriState.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
             }
+        } catch (_: Exception) {
         }
     }
 }
 
 @Composable
-private fun HarshAiAuthenticatedApp(
+private fun HarshAiAppShell(
     userId: String,
     sharedText: String?,
     sharedImageUri: Uri?,
@@ -271,9 +282,9 @@ private fun HarshAiAuthenticatedApp(
                                     viewModel = viewModel,
                                     onNavigateToStudio = { target ->
                                         when (target.uppercase()) {
-                                            "PHOTO" -> navController.navigate(HarshRoutes.PHOTO_STUDIO) { launchSingleTop = true }
-                                            "VIDEO" -> navController.navigate(HarshRoutes.VIDEO_STUDIO) { launchSingleTop = true }
-                                            "DOCUMENT" -> navController.navigate(HarshRoutes.DOCUMENT_STUDIO) { launchSingleTop = true }
+                                            "PHOTO", "PHOTO_STUDIO" -> navController.navigate(HarshRoutes.PHOTO_STUDIO) { launchSingleTop = true }
+                                            "VIDEO", "VIDEO_STUDIO" -> navController.navigate(HarshRoutes.VIDEO_STUDIO) { launchSingleTop = true }
+                                            "DOCUMENT", "DOCUMENT_STUDIO" -> navController.navigate(HarshRoutes.DOCUMENT_STUDIO) { launchSingleTop = true }
                                         }
                                     },
                                     onOpenTaskHistory = {
