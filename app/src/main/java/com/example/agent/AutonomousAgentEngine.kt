@@ -398,6 +398,53 @@ class AutonomousAgentEngine(
                     onFailure = { ToolExecResult(false, "AI generation failed: ${it.localizedMessage}") }
                 )
             }
+            "CREATE_WEBSITE" -> {
+                val prompt = """
+You are an expert senior frontend engineer and visual web designer.
+Create a complete, polished, production-quality, mobile-first website for this request:
+$input
+
+Requirements:
+- Return ONLY a complete HTML document beginning with <!doctype html>; no markdown fences or explanation.
+- Put all CSS and JavaScript inside this single HTML file. No build step and no external dependencies required.
+- Responsive layout, accessible semantic HTML, polished typography, deliberate color palette, subtle animations, working navigation and buttons.
+- Include meaningful content based on the user's request. Do not leave placeholder sections or TODOs.
+- Make every visible interactive control work.
+- Keep code robust on Android Chrome and desktop browsers.
+""".trimIndent()
+                val generated = aiEngine.generateQuickText(
+                    prompt = if (previousOutput.isNotBlank()) "$prompt\n\nAdditional context:\n$previousOutput" else prompt,
+                    isOnline = isOnline,
+                    autoOfflineFallback = autoOfflineFallback,
+                    selectedProvider = selectedProvider,
+                    openAiConfig = openAiConfig
+                )
+                generated.fold(
+                    onSuccess = { html ->
+                        val title = step.title.ifBlank { "Harsh AI Website" }
+                        documentStudio.createWebsiteHtml(title, html).fold(
+                            onSuccess = { file ->
+                                artifactDao.insertArtifact(
+                                    LocalStudioArtifactEntity(
+                                        title = file.name,
+                                        studioType = "WEBSITE",
+                                        mimeType = "text/html",
+                                        filePath = file.absolutePath
+                                    )
+                                )
+                                ToolExecResult(
+                                    true,
+                                    "Website generated and saved successfully: ${file.name}. Share/open the HTML file to preview it. Public hosting is not configured yet.",
+                                    file = file,
+                                    mimeType = "text/html"
+                                )
+                            },
+                            onFailure = { ToolExecResult(false, "Website file creation failed: ${it.localizedMessage}") }
+                        )
+                    },
+                    onFailure = { ToolExecResult(false, "Website generation failed: ${it.localizedMessage}") }
+                )
+            }
             "CREATE_WEDDING_INVITE" -> generateDocStep(
                 DocumentFormatType.WEDDING_CARD,
                 "Wedding Invitation",
