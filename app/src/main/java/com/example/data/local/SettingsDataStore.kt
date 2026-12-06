@@ -208,6 +208,7 @@ class SettingsDataStore(private val context: Context) {
         val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
         val CUSTOM_MODEL = stringPreferencesKey("custom_model")
         val CUSTOM_API_KEY_ENC = stringPreferencesKey("custom_api_key_enc")
+        val SEEDANCE_API_KEY_ENC = stringPreferencesKey("seedance_api_key_enc")
     }
 
     val settingsFlow: Flow<HarshSettings> = context.harshDataStore.data.map { prefs ->
@@ -266,6 +267,17 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setWebResearchEnabled(enabled: Boolean) {
         context.harshDataStore.edit { it[Keys.WEB_RESEARCH] = enabled }
+    }
+
+    val decryptedSeedanceApiKeyFlow: Flow<String> = context.harshDataStore.data.map { prefs ->
+        LocalKeystoreCrypto.decrypt(context, prefs[Keys.SEEDANCE_API_KEY_ENC].orEmpty())
+    }
+
+    suspend fun saveSeedanceApiKey(rawApiKey: String): Boolean {
+        val encrypted = if (rawApiKey.isBlank()) "" else LocalKeystoreCrypto.encrypt(context, rawApiKey.trim())
+        if (rawApiKey.isNotBlank() && encrypted.isBlank()) return false
+        context.harshDataStore.edit { prefs -> prefs[Keys.SEEDANCE_API_KEY_ENC] = encrypted }
+        return true
     }
 
     suspend fun clearCustomApiKey() {
