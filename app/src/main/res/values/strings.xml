@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Harsh AI</string>
+    <string name="accessibility_service_label">Harsh AI Device Assistant</string>
+    <string name="accessibility_service_description">Allows Harsh AI to understand on-screen context and execute owner-authorized Android navigation actions when explicitly enabled.</string>
+    <string name="notification_service_label">Harsh AI Notification Bridge</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="welcome_subtitle">Personal Autonomous AI Ecosystem • Hindi • Hinglish • English</string>
+    <string name="emergency_stop">Emergency Stop</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_voice">Voice</string>
+    <string name="nav_agent">Agent</string>
+    <string name="nav_studios">Studios</string>
+    <string name="nav_control">Control</string>
+</resources>

@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "User-approved persistent personal memory entry synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short label for the memory entry (1-120 chars)."
+        },
+        "content": {
+          "type": "string",
+          "description": "Detailed memory text (1-2000 chars)."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["PREFERENCE", "FACT", "TASK", "CONTACT", "STYLE", "GENERAL"],
+          "description": "Classification tag for personalized recall."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether this memory is pinned into every AI system prompt."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "content", "category", "pinned", "createdAt", "updatedAt"]
+    },
+    "ConversationSummary": {
+      "title": "ConversationSummary",
+      "description": "Cloud-synced AI conversation session metadata.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title (1-140 chars)."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Short preview of the latest message (0-300 chars)."
+        },
+        "provider": {
+          "type": "string",
+          "description": "AI provider identifier used in this session (1-60 chars)."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of messages in the conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "lastMessagePreview", "provider", "messageCount", "createdAt", "updatedAt"]
+    },
+    "AgentTaskRecord": {
+      "title": "AgentTaskRecord",
+      "description": "Autonomous agent execution history record synced to cloud.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "command": {
+          "type": "string",
+          "description": "Original Hindi, Hinglish, or English user command (1-1000 chars)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["QUEUED", "PLANNING", "RUNNING", "PAUSED", "AWAITING_CONFIRMATION", "COMPLETED", "FAILED", "CANCELLED"],
+          "description": "Current execution lifecycle state."
+        },
+        "planSummary": {
+          "type": "string",
+          "description": "Execution plan summary (0-2000 chars)."
+        },
+        "outputSummary": {
+          "type": "string",
+          "description": "Actual execution output summary (0-4000 chars)."
+        },
+        "stepCount": {
+          "type": "integer",
+          "description": "Total planned execution steps."
+        },
+        "completedSteps": {
+          "type": "integer",
+          "description": "Number of completed execution steps."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "command", "status", "planSummary", "outputSummary", "stepCount", "completedSteps", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Owner-isolated personal memory records."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/ConversationSummary" },
+      "description": "Owner-isolated AI chat session summaries."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AgentTaskRecord" },
+      "description": "Owner-isolated autonomous agent task logs."
+    }
+  }
+}

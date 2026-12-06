@@ -1,0 +1,778 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.data.local.AiProviderOption
+import com.example.data.local.HarshSettings
+import com.example.data.local.LocalMemoryEntity
+import com.example.data.local.LocalMessageEntity
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.ImagePart
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
+
+private const val AI_TAG = "HarshAiEngine"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val IMAGE_TIMEOUT_MS = 60_000L
+
+private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_PHRASES = listOf(
+    "unavailable", "overloaded", "high demand", "resource exhausted",
+    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
+)
+
+data class PlannedAgentStep(
+    val title: String,
+    val tool: String,
+    val input: String,
+    val requiresConfirmation: Boolean
+)
+
+data class PlannedAgentWorkflow(
+    val intentSummary: String,
+    val missingInputQuestion: String,
+    val steps: List<PlannedAgentStep>
+)
+
+data class VideoEditCommandPlan(
+    val startSec: Float,
+    val endSec: Float,
+    val speed: Float,
+    val filterPreset: String,
+    val aspectPreset: String,
+    val subtitleLanguage: String,
+    val subtitleOverlayText: String,
+    val summary: String
+)
+
+class HarshAiEngine(
+    private val webResearchService: WebResearchService = WebResearchService(),
+    private val offlineEngine: OfflineAssistantEngine = OfflineAssistantEngine()
+) {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    // --- Lazy Gemini Models via Firebase AI Logic ---
+    private fun buildTextModel(
+        modelName: String,
+        level: ThinkingLevel,
+        systemPrompt: String
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        systemInstruction = content { text(systemPrompt) },
+        generationConfig = generationConfig {
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        }
+    )
+
+    private val plannerSchema: Schema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "intentSummary" to Schema.string(description = "Brief summary of user intent in user's language"),
+                "missingInputQuestion" to Schema.string(description = "Empty string if all inputs present, otherwise short question for missing input"),
+                "steps" to Schema.array(
+                    items = Schema.obj(
+                        properties = mapOf(
+                            "title" to Schema.string(description = "Short human-readable step title"),
+                            "tool" to Schema.enumeration(
+                                values = listOf(
+                                    "WEB_SEARCH",
+                                    "AI_GENERATE",
+                                    "CREATE_PDF",
+                                    "CREATE_WEDDING_INVITE",
+                                    "CREATE_INVOICE",
+                                    "CREATE_WORD_DOC",
+                                    "CREATE_EXCEL_SHEET",
+                                    "CREATE_PPT_DECK",
+                                    "OPEN_APP",
+                                    "SET_ALARM",
+                                    "SET_TIMER",
+                                    "VOLUME_CONTROL",
+                                    "MEDIA_CONTROL",
+                                    "COMPOSE_SMS",
+                                    "MAKE_CALL",
+                                    "SAVE_MEMORY",
+                                    "READ_NOTIFICATIONS",
+                                    "OPEN_PHOTO_STUDIO",
+                                    "OPEN_VIDEO_STUDIO",
+                                    "SHARE_LAST_FILE"
+                                ),
+                                description = "Supported executable tool identifier"
+                            ),
+                            "input" to Schema.string(description = "Exact parameters or content for this tool"),
+                            "requiresConfirmation" to Schema.boolean(description = "True for calls, SMS, deletions, or payments")
+                        )
+                    ),
+                    description = "Ordered list of executable tool steps (1 to 8 steps)"
+                )
+            )
+        )
+    }
+
+    private fun buildPlannerModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = content {
+                text(
+                    """You are HARSH AI's Autonomous Agent Planner.
+Understand Hindi, Hinglish, and English commands (including multi-step continuous commands).
+Convert the user's request into concrete executable Android tool steps.
+Never invent unsupported tools. Set requiresConfirmation=true for COMPOSE_SMS, MAKE_CALL, or any sensitive operation.
+For SET_TIMER use seconds or minutes in input (e.g., '300|Tea timer'). For SET_ALARM use 'HH:MM|Label' (e.g., '06:30|Morning Gym').
+For VOLUME_CONTROL use 'UP', 'DOWN', 'MUTE', or 'MAX'. For MEDIA_CONTROL use 'PLAY_PAUSE', 'NEXT', 'PREVIOUS'.
+For OPEN_APP put the app name (e.g., 'WhatsApp', 'YouTube', 'Camera', 'Settings', 'Chrome').
+For CREATE_WEDDING_INVITE / CREATE_INVOICE / CREATE_PDF / CREATE_WORD_DOC / CREATE_EXCEL_SHEET / CREATE_PPT_DECK put concise title and details."""
+                )
+            },
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = plannerSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            }
+        )
+
+    private val primaryPlannerModel by lazy {
+        buildPlannerModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+    }
+
+    private val fallbackPlannerModel by lazy {
+        buildPlannerModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+    }
+
+    private val videoCommandSchema: Schema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "startSec" to Schema.double(description = "Trim start in seconds (>= 0)"),
+                "endSec" to Schema.double(description = "Trim end in seconds (0 means full video, 30 for 30s reel)"),
+                "speed" to Schema.double(description = "Playback speed multiplier: 0.5 for slow-mo, 1.0 normal, 1.5/2.0 fast"),
+                "filterPreset" to Schema.enumeration(
+                    values = listOf("NONE", "CINEMATIC", "VIVID", "NOIR", "WARM_GOLD"),
+                    description = "Visual grade preset"
+                ),
+                "aspectPreset" to Schema.enumeration(
+                    values = listOf("ORIGINAL", "REEL_9_16", "SQUARE_1_1", "LANDSCAPE_16_9"),
+                    description = "Output aspect ratio preset"
+                ),
+                "subtitleLanguage" to Schema.enumeration(
+                    values = listOf("NONE", "HINDI", "ENGLISH"),
+                    description = "Subtitle overlay language"
+                ),
+                "subtitleOverlayText" to Schema.string(description = "Caption/subtitle line to burn into the video in requested language"),
+                "summary" to Schema.string(description = "Short confirmation of applied edits in user language")
+            )
+        )
+    }
+
+    private val primaryVideoModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = videoCommandSchema
+                maxOutputTokens = 2048
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            }
+        )
+    }
+
+    private val fallbackVideoModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = videoCommandSchema
+                maxOutputTokens = 2048
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            }
+        )
+    }
+
+    private val imageEditModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-nano-banana-2.1",
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+            }
+        )
+    }
+
+    private fun isTransientFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
+            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(AI_TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientFailure(e)) throw e
+            Log.w(AI_TAG, "Primary model transient failure; failing over", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    fun buildSystemPrompt(settings: HarshSettings, memories: List<LocalMemoryEntity>): String {
+        val memoryContext = memories
+            .sortedByDescending { it.pinned }
+            .take(12)
+            .joinToString("\n") { "- [${it.category}] ${it.title}: ${it.content}" }
+
+        return buildString {
+            appendLine("You are HARSH AI — the owner's personal autonomous Android AI assistant.")
+            appendLine("Fluent in Hindi (Devanagari), Hinglish (Roman Hindi + English), and English.")
+            appendLine("Preferred response language style: ${settings.preferredLanguage}. Mirror the user's language naturally.")
+            appendLine("Be actionable, accurate, concise, and helpful across coding, math, translation, planning, creative studio tasks, and Android guidance.")
+            appendLine("Never fabricate completed device actions; be transparent about what was executed vs what requires owner action.")
+            if (memoryContext.isNotBlank()) {
+                appendLine("\nOwner's Saved Personal Memory:")
+                appendLine(memoryContext)
+            }
+        }
+    }
+
+    /**
+     * Streams AI chat responses across Gemini (Firebase AI Logic), OpenAI-compatible API,
+     * or On-Device Offline Engine with optional live web research grounding, image vision, or PDF attachment.
+     */
+    fun streamChatResponse(
+        prompt: String,
+        history: List<LocalMessageEntity>,
+        memories: List<LocalMemoryEntity>,
+        settings: HarshSettings,
+        isOnline: Boolean,
+        customApiKey: String,
+        attachedImage: Bitmap? = null,
+        attachedPdfBytes: ByteArray? = null,
+        attachedDocText: String? = null,
+        useWebResearch: Boolean = false
+    ): Flow<String> = flow {
+        // 1. Offline routing
+        if (settings.selectedProvider == AiProviderOption.OFFLINE_LOCAL || (!isOnline && settings.autoOfflineFallback)) {
+            emit(offlineEngine.respond(prompt, memories, settings.preferredLanguage))
+            return@flow
+        }
+
+        if (!isOnline) {
+            throw IllegalStateException("Device is offline. Enable Auto Offline Fallback in Settings or reconnect to internet.")
+        }
+
+        // 2. Optional Live Web Research enrichment
+        var enrichedPrompt = prompt
+        if (useWebResearch && settings.webResearchEnabled) {
+            val searchRes = webResearchService.searchWeb(prompt, maxResults = 4).getOrNull().orEmpty()
+            if (searchRes.isNotEmpty()) {
+                val contextBlock = searchRes.joinToString("\n") { item ->
+                    "• ${item.title}: ${item.snippet} (${item.url})"
+                }
+                enrichedPrompt = """Live Web Research Context:
+$contextBlock
+
+User Question:
+$prompt
+
+Synthesize an accurate answer grounded in the live sources above and cite URLs where helpful."""
+            }
+        }
+        if (!attachedDocText.isNullOrBlank()) {
+            enrichedPrompt = """Attached Document Content:
+${attachedDocText.take(12000)}
+
+User Request:
+$enrichedPrompt"""
+        }
+
+        val systemPrompt = buildSystemPrompt(settings, memories)
+
+        // 3. OpenAI-Compatible Provider streaming
+        if (settings.selectedProvider == AiProviderOption.OPENAI_COMPATIBLE) {
+            if (customApiKey.isBlank()) {
+                throw IllegalStateException("OpenAI-compatible API key is not configured. Add it in Settings or switch to Gemini 4 Hydrogen.")
+            }
+            streamOpenAiCompatible(
+                baseUrl = settings.customBaseUrl,
+                apiKey = customApiKey,
+                modelName = settings.customModelName,
+                systemPrompt = systemPrompt,
+                history = history,
+                userPrompt = enrichedPrompt
+            ).collect { chunk -> emit(chunk) }
+            return@flow
+        }
+
+        // 4. Gemini via Firebase AI Logic (with ThinkingConfig & split-timeout failover)
+        val primaryModelName = settings.selectedProvider.modelId
+        val primaryLevel = when (settings.selectedProvider) {
+            AiProviderOption.GEMINI_FLASH_LITE -> ThinkingLevel.MINIMAL
+            else -> ThinkingLevel.LOW
+        }
+        val primaryModel = buildTextModel(primaryModelName, primaryLevel, systemPrompt)
+        val fallbackModel = buildTextModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
+
+        val chatHistory: List<Content> = history.takeLast(12).mapNotNull { msg ->
+            if (msg.content.isBlank()) null
+            else content(role = if (msg.role == "user") "user" else "model") {
+                text(msg.content)
+            }
+        }
+
+        val hasMultimodal = attachedImage != null || (attachedPdfBytes != null && attachedPdfBytes.isNotEmpty())
+        val multimodalContent = if (hasMultimodal) {
+            content("user") {
+                if (attachedImage != null) image(attachedImage)
+                if (attachedPdfBytes != null && attachedPdfBytes.size < 18 * 1024 * 1024) {
+                    inlineData(attachedPdfBytes, "application/pdf")
+                }
+                text(enrichedPrompt)
+            }
+        } else null
+
+        val accumulated = StringBuilder()
+        var succeeded = false
+        try {
+            withTimeout(PRIMARY_TIMEOUT_MS) {
+                val stream = if (multimodalContent != null) {
+                    primaryModel.generateContentStream(multimodalContent)
+                } else {
+                    primaryModel.startChat(history = chatHistory).sendMessageStream(enrichedPrompt)
+                }
+                stream.collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
+                }
+                succeeded = true
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(AI_TAG, "Primary stream timed out; falling back to gemini-3.5-flash-lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientFailure(e) || primaryModelName == "gemini-3.5-flash-lite") {
+                throw e
+            }
+            Log.w(AI_TAG, "Primary stream transient error; falling back to gemini-3.5-flash-lite", e)
+        }
+
+        if (!succeeded) {
+            accumulated.clear()
+            withTimeout(FALLBACK_TIMEOUT_MS) {
+                val stream = if (multimodalContent != null) {
+                    fallbackModel.generateContentStream(multimodalContent)
+                } else {
+                    fallbackModel.startChat(history = chatHistory).sendMessageStream(enrichedPrompt)
+                }
+                stream.collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun streamOpenAiCompatible(
+        baseUrl: String,
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        history: List<LocalMessageEntity>,
+        userPrompt: String
+    ): Flow<String> = flow {
+        val url = baseUrl.trimEnd('/') + "/chat/completions"
+        val messagesJson = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            history.takeLast(10).forEach { msg ->
+                put(
+                    JSONObject()
+                        .put("role", if (msg.role == "user") "user" else "assistant")
+                        .put("content", msg.content)
+                )
+            }
+            put(JSONObject().put("role", "user").put("content", userPrompt))
+        }
+        val payload = JSONObject()
+            .put("model", modelName)
+            .put("stream", true)
+            .put("messages", messagesJson)
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val errBody = response.body?.string().orEmpty().take(300)
+                throw IllegalStateException("OpenAI-compatible API error (${response.code}): $errBody")
+            }
+            val body = response.body ?: throw IllegalStateException("Empty response body from provider")
+            val reader = BufferedReader(InputStreamReader(body.byteStream()))
+            val accumulated = StringBuilder()
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val trimmed = line!!.trim()
+                if (!trimmed.startsWith("data:")) continue
+                val data = trimmed.removePrefix("data:").trim()
+                if (data == "[DONE]") break
+                try {
+                    val obj = JSONObject(data)
+                    val delta = obj.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("delta")
+                        ?.optString("content")
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (accumulated.isEmpty()) {
+                throw IllegalStateException("Provider returned empty completion.")
+            }
+        }
+    }
+
+    /**
+     * Structured JSON autonomous agent planning via Gemini (with offline deterministic planner fallback).
+     */
+    suspend fun planAutonomousWorkflow(
+        command: String,
+        isOnline: Boolean
+    ): Result<PlannedAgentWorkflow> = withContext(Dispatchers.IO) {
+        if (!isOnline) {
+            return@withContext Result.success(buildOfflineWorkflowPlan(command))
+        }
+        try {
+            val jsonString = runWithFallback(
+                primary = primaryPlannerModel,
+                fallback = fallbackPlannerModel
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream("Plan this owner command into executable tool steps: $command")
+                    .collect { chunk -> buffer.append(chunk.text.orEmpty()) }
+                buffer.toString()
+            }
+            if (jsonString.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("Planner returned empty JSON."))
+            }
+            val root = JSONObject(jsonString)
+            val intentSummary = root.optString("intentSummary", command)
+            val missingInput = root.optString("missingInputQuestion", "")
+            val stepsArr = root.optJSONArray("steps") ?: JSONArray()
+            val steps = (0 until stepsArr.length()).mapNotNull { idx ->
+                val obj = stepsArr.optJSONObject(idx) ?: return@mapNotNull null
+                PlannedAgentStep(
+                    title = obj.optString("title", "Execute step ${idx + 1}"),
+                    tool = obj.optString("tool", "AI_GENERATE"),
+                    input = obj.optString("input", command),
+                    requiresConfirmation = obj.optBoolean("requiresConfirmation", false)
+                )
+            }
+            if (steps.isEmpty()) {
+                Result.success(buildOfflineWorkflowPlan(command))
+            } else {
+                Result.success(PlannedAgentWorkflow(intentSummary, missingInput, steps))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AI_TAG, "Autonomous planning failed", e)
+            Result.failure(e)
+        }
+    }
+
+    fun buildOfflineWorkflowPlan(command: String): PlannedAgentWorkflow {
+        val lower = command.lowercase()
+        val steps = mutableListOf<PlannedAgentStep>()
+
+        if (lower.contains("wedding") || lower.contains("shaadi") || lower.contains("vivah")) {
+            steps.add(PlannedAgentStep("Generate Wedding Invitation PDF", "CREATE_WEDDING_INVITE", command, false))
+        }
+        if (lower.contains("invoice") || lower.contains("bill") || lower.contains("receipt")) {
+            steps.add(PlannedAgentStep("Generate Invoice / Receipt PDF", "CREATE_INVOICE", command, false))
+        }
+        if (lower.contains("pdf") && steps.isEmpty()) {
+            steps.add(PlannedAgentStep("Create PDF Document", "CREATE_PDF", command, false))
+        }
+        if (lower.contains("word") || lower.contains("docx")) {
+            steps.add(PlannedAgentStep("Create Word Document", "CREATE_WORD_DOC", command, false))
+        }
+        if (lower.contains("excel") || lower.contains("sheet") || lower.contains("csv")) {
+            steps.add(PlannedAgentStep("Create Excel Spreadsheet", "CREATE_EXCEL_SHEET", command, false))
+        }
+        if (lower.contains("ppt") || lower.contains("powerpoint") || lower.contains("slides")) {
+            steps.add(PlannedAgentStep("Create PowerPoint Deck", "CREATE_PPT_DECK", command, false))
+        }
+        if (lower.contains("timer")) {
+            steps.add(PlannedAgentStep("Set Countdown Timer", "SET_TIMER", command, false))
+        }
+        if (lower.contains("alarm")) {
+            steps.add(PlannedAgentStep("Set Alarm", "SET_ALARM", command, false))
+        }
+        if (lower.contains("volume") || lower.contains("awaz")) {
+            val dir = when {
+                lower.contains("mute") || lower.contains("band") -> "MUTE"
+                lower.contains("kam") || lower.contains("down") || lower.contains("low") -> "DOWN"
+                else -> "UP"
+            }
+            steps.add(PlannedAgentStep("Adjust Device Volume", "VOLUME_CONTROL", dir, false))
+        }
+        if (lower.contains("call") || lower.contains("phone lagao")) {
+            steps.add(PlannedAgentStep("Place Phone Call", "MAKE_CALL", command, true))
+        }
+        if (lower.contains("sms") || lower.contains("message bhej")) {
+            steps.add(PlannedAgentStep("Compose & Send SMS", "COMPOSE_SMS", command, true))
+        }
+        if (lower.contains("open ") || lower.contains("kholo")) {
+            steps.add(PlannedAgentStep("Launch Installed App", "OPEN_APP", command, false))
+        }
+        if (lower.contains("photo") || lower.contains("background") || lower.contains("passport")) {
+            steps.add(PlannedAgentStep("Open Photo Studio Workflow", "OPEN_PHOTO_STUDIO", command, false))
+        }
+        if (lower.contains("video") || lower.contains("reel") || lower.contains("montage")) {
+            steps.add(PlannedAgentStep("Open Video Studio Workflow", "OPEN_VIDEO_STUDIO", command, false))
+        }
+        if (lower.contains("remember") || lower.contains("yaad rakh")) {
+            steps.add(PlannedAgentStep("Save to Personal Memory", "SAVE_MEMORY", command, false))
+        }
+        if (steps.isEmpty()) {
+            steps.add(PlannedAgentStep("Analyze & Execute Local Request", "AI_GENERATE", command, false))
+        }
+        return PlannedAgentWorkflow(
+            intentSummary = "Offline Execution Plan for: $command",
+            missingInputQuestion = "",
+            steps = steps
+        )
+    }
+
+    /**
+     * Parses Hindi / Hinglish / English natural-language Video Studio editing commands
+     * into real Media3 Transformer parameters.
+     */
+    suspend fun parseVideoCommand(command: String, isOnline: Boolean): Result<VideoEditCommandPlan> =
+        withContext(Dispatchers.IO) {
+            if (!isOnline) {
+                return@withContext Result.success(parseVideoCommandLocally(command))
+            }
+            try {
+                val prompt = """Parse this natural-language video editing command (Hindi, Hinglish, or English) into exact Media3 edit settings:
+Command: "$command"
+Examples:
+- "Is video ko cinematic bana do" -> filterPreset=CINEMATIC, speed=1.0
+- "Isme Hindi subtitles laga do" -> subtitleLanguage=HINDI, subtitleOverlayText in Devanagari Hindi
+- "Is video ko 30 second ki reel bana do" -> startSec=0, endSec=30, aspectPreset=REEL_9_16
+- "Slow motion kar do" -> speed=0.5"""
+
+                val jsonString = runWithFallback(primaryVideoModel, fallbackVideoModel) { model ->
+                    val sb = StringBuilder()
+                    model.generateContentStream(prompt).collect { sb.append(it.text.orEmpty()) }
+                    sb.toString()
+                }
+                val json = JSONObject(jsonString)
+                Result.success(
+                    VideoEditCommandPlan(
+                        startSec = json.optDouble("startSec", 0.0).toFloat().coerceAtLeast(0f),
+                        endSec = json.optDouble("endSec", 0.0).toFloat().coerceAtLeast(0f),
+                        speed = json.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 3.0f),
+                        filterPreset = json.optString("filterPreset", "NONE"),
+                        aspectPreset = json.optString("aspectPreset", "ORIGINAL"),
+                        subtitleLanguage = json.optString("subtitleLanguage", "NONE"),
+                        subtitleOverlayText = json.optString("subtitleOverlayText", ""),
+                        summary = json.optString("summary", "Applied video edit parameters.")
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Result.success(parseVideoCommandLocally(command))
+            }
+        }
+
+    fun parseVideoCommandLocally(command: String): VideoEditCommandPlan {
+        val lower = command.lowercase()
+        val isReel = lower.contains("reel") || lower.contains("short") || lower.contains("9:16")
+        val secMatch = Regex("(\\d+)\\s*(sec|second|s)").find(lower)
+        val endSec = secMatch?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: if (isReel) 30f else 0f
+        val speed = when {
+            lower.contains("slow") || lower.contains("dheere") -> 0.5f
+            lower.contains("fast") || lower.contains("tez") || lower.contains("2x") -> 2.0f
+            else -> 1.0f
+        }
+        val filter = when {
+            lower.contains("cinematic") -> "CINEMATIC"
+            lower.contains("noir") || lower.contains("black") -> "NOIR"
+            lower.contains("gold") || lower.contains("warm") -> "WARM_GOLD"
+            lower.contains("vivid") || lower.contains("enhance") -> "VIVID"
+            else -> "NONE"
+        }
+        val subLang = when {
+            lower.contains("hindi") && (lower.contains("subtitle") || lower.contains("caption")) -> "HINDI"
+            lower.contains("english") && (lower.contains("subtitle") || lower.contains("caption")) -> "ENGLISH"
+            else -> "NONE"
+        }
+        val subText = when (subLang) {
+            "HINDI" -> "हर्ष AI द्वारा तैयार वीडियो"
+            "ENGLISH" -> "Edited with Harsh AI Studio"
+            else -> ""
+        }
+        return VideoEditCommandPlan(
+            startSec = 0f,
+            endSec = endSec,
+            speed = speed,
+            filterPreset = filter,
+            aspectPreset = if (isReel) "REEL_9_16" else "ORIGINAL",
+            subtitleLanguage = subLang,
+            subtitleOverlayText = subText,
+            summary = "Configured: filter=$filter, speed=${speed}x, end=${if (endSec > 0) "${endSec.toInt()}s" else "full"}, aspect=${if (isReel) "9:16 Reel" else "Original"}"
+        )
+    }
+
+    /**
+     * Runtime AI Photo Generation & Editing via Gemini Nano Banana 2.1 (`gemini-nano-banana-2.1`).
+     * Enforces STRICT FACE IDENTITY PRESERVATION on all photo edits and surfaces real errors (no mocks).
+     */
+    suspend fun editPhotoWithGemini(
+        sourceBitmap: Bitmap?,
+        editInstruction: String,
+        strictFacePreservation: Boolean = true
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        try {
+            val identityDirective = if (strictFacePreservation && sourceBitmap != null) {
+                """STRICT FACE IDENTITY PRESERVATION MANDATE:
+Use the original uploaded photograph as the ONLY source of facial identity.
+Strictly preserve the original person's eyes, nose, lips, eyebrows, jawline, cheeks, chin, skin tone, natural skin texture, facial proportions, and original age and gender appearance.
+NEVER replace, morph, beautify away, or regenerate the original face.
+ONLY modify the exact elements requested below:
+"""
+            } else ""
+
+            val fullPrompt = "$identityDirective$editInstruction"
+
+            val response = withTimeout(IMAGE_TIMEOUT_MS) {
+                if (sourceBitmap != null) {
+                    imageEditModel.generateContent(
+                        content {
+                            image(sourceBitmap)
+                            text(fullPrompt)
+                        }
+                    )
+                } else {
+                    imageEditModel.generateContent(fullPrompt)
+                }
+            }
+
+            val imagePart = response.candidates.firstOrNull()
+                ?.content?.parts?.filterIsInstance<ImagePart>()
+                ?.firstOrNull()
+
+            val resultBitmap = imagePart?.image
+            if (resultBitmap != null) {
+                Result.success(resultBitmap)
+            } else {
+                Result.failure(IllegalStateException("Gemini image model returned no image output."))
+            }
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("AI image generation timed out after 60 seconds. Please retry."))
+        } catch (e: QuotaExceededException) {
+            Result.failure(IllegalStateException("Image generation quota exceeded (requires Firebase Blaze plan or lower rate)."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AI_TAG, "Gemini image edit/generation failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Generates rich creative copy (wedding invitation, invoice items, script, poster text) via Gemini.
+     */
+    suspend fun generateQuickText(prompt: String, isOnline: Boolean): Result<String> =
+        withContext(Dispatchers.IO) {
+            if (!isOnline) {
+                return@withContext Result.success(prompt)
+            }
+            try {
+                val primary = buildTextModel(
+                    "gemini-4-hydrogen",
+                    ThinkingLevel.LOW,
+                    "You are Harsh AI Creative Writer. Output clean, ready-to-print text in the user's language (Hindi/Hinglish/English) without meta-commentary."
+                )
+                val fallback = buildTextModel(
+                    "gemini-3.5-flash-lite",
+                    ThinkingLevel.MINIMAL,
+                    "You are Harsh AI Creative Writer. Output clean, ready-to-print text."
+                )
+                val text = runWithFallback(primary, fallback) { model ->
+                    val sb = StringBuilder()
+                    model.generateContentStream(prompt).collect { sb.append(it.text.orEmpty()) }
+                    sb.toString()
+                }
+                if (text.isBlank()) Result.failure(IllegalStateException("Empty AI output"))
+                else Result.success(text.trim())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+}

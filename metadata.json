@@ -1,0 +1,6 @@
+{
+  "name": "Harsh AI",
+  "description": "Personal Android AI ecosystem with Gemini & multi-provider chat, autonomous agent, Hindi/English voice assistant, AI photo & video studios, document studio, device control, and cloud-synced memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
