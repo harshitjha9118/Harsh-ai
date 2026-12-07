@@ -16,7 +16,6 @@ import com.example.data.remote.AgentTaskStatus
 import com.example.data.remote.FirestoreRepository
 import com.example.data.remote.MemoryCategory
 import com.example.device.DeviceControlManager
-import com.example.device.HarshNotificationListenerService
 import com.example.studio.DocumentFormatType
 import com.example.studio.DocumentStudioEngine
 import kotlinx.coroutines.CompletableDeferred
@@ -508,16 +507,6 @@ Requirements:
                     )
                 )
                 ToolExecResult(true, "Saved to Personal Memory (ID: $id).")
-            }
-            "READ_NOTIFICATIONS" -> {
-                val notes = HarshNotificationListenerService.notifications.value
-                if (!HarshNotificationListenerService.isConnected.value) {
-                    ToolExecResult(false, "Notification Access is disabled. Enable it in Device Control to read notifications.")
-                } else if (notes.isEmpty()) {
-                    ToolExecResult(true, "No active notifications right now.")
-                } else {
-                    ToolExecResult(true, notes.take(6).joinToString("\n") { "• ${it.title}: ${it.text}" })
-                }
             }
             "OPEN_PHOTO_STUDIO" -> ToolExecResult(
                 true,
